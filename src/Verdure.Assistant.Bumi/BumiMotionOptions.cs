@@ -88,11 +88,12 @@ public sealed class BumiCameraOptions
     public int FrameTimeoutMs { get; set; } = 3000;
 
     /// <summary>
-    /// 小智识图接口。只在小智服务端调用 <c>self.camera.take_photo</c> 时使用；
+    /// 小智识图接口（实测可用路径是 <c>http://api.xiaozhi.me/vision/explain</c>，不需要令牌；
+    /// 旧的 <c>/mcp/vision/explain</c> 已返回 404）。只在小智服务端调用 <c>self.camera.take_photo</c> 时使用；
     /// 也可以改成任意兼容的 multipart 接口。留空则拍照可用、识图不可用。
     /// </summary>
-    public string ExplainUrl { get; set; } = "http://api.xiaozhi.me/mcp/vision/explain";
+    public string ExplainUrl { get; set; } = "http://api.xiaozhi.me/vision/explain";
 
-    /// <summary>识图接口的 Bearer 令牌；默认值为占位，真实值按官方文档在机器人上配置，不要提交到仓库。</summary>
+    /// <summary>识图接口的 Bearer 令牌；当前小智接口不需要。填了就会带上，不要提交到仓库。</summary>
     public string ExplainToken { get; set; } = string.Empty;
 }

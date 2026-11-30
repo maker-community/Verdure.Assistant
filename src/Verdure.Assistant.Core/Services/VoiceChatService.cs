@@ -88,6 +88,9 @@ public class VoiceChatService : IVoiceChatService
     public event EventHandler<LlmMessage>? LlmMessageReceived;
     public event EventHandler<TtsMessage>? TtsStateChanged;
 
+    // 服务端下发的识图接口（MCP initialize 的 capabilities.vision）
+    public event EventHandler<VisionCapabilityEventArgs>? VisionCapabilityReceived;
+
     public bool IsVoiceChatActive => _isVoiceChatActive;
     public bool IsConnected => _communicationClient?.IsConnected ?? false;
 
@@ -1681,20 +1684,23 @@ public class VoiceChatService : IVoiceChatService
                     responseElement.RootElement.TryGetProperty("method", out var methodElement))
                 {
                     var method = methodElement.GetString();
+                    var requestId = idElement.ValueKind == JsonValueKind.Number && idElement.TryGetInt32(out var numericId)
+                        ? numericId
+                        : 0;
 
-                    _logger?.LogDebug("处理MCP响应, 方法: {Method}", method);
+                    _logger?.LogDebug("处理MCP响应, 方法: {Method}, id: {Id}", method, requestId);
 
                     responseElement.RootElement.TryGetProperty("params", out var resultElement);
                     switch (method)
                     {
                         case "initialize":
-                            // 处理初始化响应（id通常为1）
-                            HandleMcpInitializeResponse(resultElement);
+                            // 服务端（MCP client）发来的 initialize 请求，回 result 并记录它下发的识图接口
+                            HandleMcpInitializeResponse(resultElement, requestId);
                             break;
 
                         case "tools/list":
-                            // 处理工具列表响应（id通常为2或更大）
-                            HandleMcpToolsListResponse(resultElement);
+                            // 服务端请求工具列表，按原 id 回复
+                            HandleMcpToolsListResponse(resultElement, requestId);
                             break;
 
                         case "tools/call":
@@ -1723,21 +1729,38 @@ public class VoiceChatService : IVoiceChatService
     #endregion
 
     /// <summary>
-    /// 处理MCP初始化响应
+    /// 处理 MCP 初始化请求：按 MCP 规范回 result（服务端要拿到它才会继续发 tools/list），
+    /// 并记录服务端下发的识图接口（<c>capabilities.vision</c>）。
     /// </summary>
-    private void HandleMcpInitializeResponse(JsonElement resultElement)
+    private void HandleMcpInitializeResponse(JsonElement parameters, int requestId)
     {
         try
         {
             _logger?.LogInformation("设备已准备好MCP初始化，开始自动初始化MCP协议");
 
+            TryRaiseVisionCapability(parameters);
+
             if (_communicationClient is WebSocketClient wsClient)
             {
-                // 在后台线程执行MCP初始化
+                // 回复服务端的 initialize 请求；不回 result 的话部分服务端不会继续 tools/list。
+                var resultJson = JsonSerializer.Serialize(new
+                {
+                    jsonrpc = "2.0",
+                    id = requestId,
+                    result = new
+                    {
+                        protocolVersion = "2024-11-05",
+                        capabilities = new { tools = new { } },
+                        serverInfo = new { name = "Verdure.Assistant", version = "1.0.0" }
+                    }
+                });
+
                 _ = Task.Run(async () =>
                 {
                     try
                     {
+                        await wsClient.SendMcpMessageAsync(JsonDocument.Parse(resultJson));
+                        _logger?.LogInformation("已响应 MCP initialize（id={Id}）", requestId);
                         await wsClient.InitializeMcpAsync();
                         _logger?.LogInformation("MCP协议初始化完成");
                     }
@@ -1760,9 +1783,47 @@ public class VoiceChatService : IVoiceChatService
     }
 
     /// <summary>
-    /// 处理MCP工具列表响应
+    /// 从 initialize 参数里取服务端下发的识图接口并广播。令牌是会话级的，不写日志。
     /// </summary>
-    private void HandleMcpToolsListResponse(JsonElement toolsElement)
+    private void TryRaiseVisionCapability(JsonElement parameters)
+    {
+        try
+        {
+            if (parameters.ValueKind != JsonValueKind.Object ||
+                !parameters.TryGetProperty("capabilities", out var capabilities) ||
+                !capabilities.TryGetProperty("vision", out var vision) ||
+                vision.ValueKind != JsonValueKind.Object)
+            {
+                return;
+            }
+
+            var url = vision.TryGetProperty("url", out var urlElement) && urlElement.ValueKind == JsonValueKind.String
+                ? urlElement.GetString()
+                : null;
+            if (string.IsNullOrWhiteSpace(url))
+            {
+                return;
+            }
+
+            var token = vision.TryGetProperty("token", out var tokenElement) && tokenElement.ValueKind == JsonValueKind.String
+                ? tokenElement.GetString()
+                : null;
+
+            _logger?.LogInformation(
+                "服务端下发识图接口 {Url}（令牌{TokenState}）", url, string.IsNullOrWhiteSpace(token) ? "缺失" : "已提供");
+
+            VisionCapabilityReceived?.Invoke(this, new VisionCapabilityEventArgs(url, token));
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "解析服务端下发的识图接口失败");
+        }
+    }
+
+    /// <summary>
+    /// 处理服务端的工具列表请求：按原 id 回复，id 不对服务端会把响应丢掉。
+    /// </summary>
+    private void HandleMcpToolsListResponse(JsonElement toolsElement, int requestId)
     {
         try
         {
@@ -1779,7 +1840,7 @@ public class VoiceChatService : IVoiceChatService
                 });
             }
 
-            _logger?.LogInformation("响应mcp 工具列表");
+            _logger?.LogInformation("响应mcp 工具列表（id={Id}，{Count} 个工具）", requestId, tools.Count);
 
             if (_communicationClient is WebSocketClient wsClient)
             {
@@ -1788,7 +1849,7 @@ public class VoiceChatService : IVoiceChatService
                 {
                     try
                     {
-                        await wsClient.SendMcpToolsListResponseAsync(2, tools, null);
+                        await wsClient.SendMcpToolsListResponseAsync(requestId, tools, null);
                         _logger?.LogInformation("mcp 工具列表已发送");
                     }
                     catch (Exception ex)
@@ -1825,6 +1886,10 @@ public class VoiceChatService : IVoiceChatService
                         // 如果有MCP集成服务，注册工具调用结果
                         _logger?.LogInformation("响应mcp 工具调用结果");
                         var content = await _mcpServer.HandleRequestAsync(resultJson);
+                        _logger?.LogDebug(
+                            "MCP tools/call 回复（{Length} 字节）：{Preview}",
+                            content.Length,
+                            content.Length > 600 ? content[..600] : content);
                         await wsClient.SendMcpMessageAsync(JsonDocument.Parse(content));
                     }
                     catch (Exception ex)

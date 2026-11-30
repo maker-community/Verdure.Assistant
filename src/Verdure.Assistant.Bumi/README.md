@@ -54,6 +54,7 @@ dotnet run --project src/Verdure.Assistant.Bumi
 | GET | `/api/robot/status` | 运动状态（是否启用/移动/就绪、workmode）与摄像头帧计数 |
 | POST | `/api/robot/move` | 手动测试行走：`{"direction":"forward","seconds":1,"speedPercent":50}` |
 | POST | `/api/robot/stop` | 立刻停车，任何时候都可用 |
+| GET | `/api/robot/camera/snapshot` | 诊断用：直接返回一张当前画面（JPEG），不经过大模型 |
 
 示例：
 
@@ -90,8 +91,21 @@ curl -X POST http://192.168.55.1:5031/api/robot/stop
 | `self.robot.get_device_status` | 运动状态（是否启用、是否移动、workmode、最近错误） |
 
 拍照用的是**脱敏视频流**（640×480 / 30 fps / YUYV422）：EDU 算力板机型上原始流是 0 帧，而且脱敏流的人脸已经打码，
-所以能做"这是什么/桌上有什么"，**不能**做人脸识别。识图接口在 `BumiCamera:ExplainUrl`，
-令牌在 `BumiCamera:ExplainToken`（按官方文档在机器人本地填写，不要提交）。
+所以能做"这是什么/桌上有什么"，**不能**做人脸识别。
+
+识图接口**优先用服务端下发的**：连接建立后服务端在 MCP `initialize` 的
+`params.capabilities.vision` 里给出 `url` 和会话级 `token`，`BumiToolRegistrationService` 收到后转给相机设备；
+`BumiCamera:ExplainUrl` / `ExplainToken` 只是连上之前的兜底默认值。
+
+### 实测：语音 → 拍照 → 识图 的三处坑（2026-11-30，api.tenclass.net）
+
+1. 设备必须回 MCP `initialize` 的 **result**，否则服务端永远不发 `tools/list`，大模型根本不知道有工具。
+2. `tools/list` 的响应**不能**带 `"nextCursor": null`：服务端会当成"还有下一页"无限重发，
+   每发一次就把同一批工具再注册一遍，最后报 `Duplicate tool names` 并把 `tools/call` 的结果丢掉。
+   没有下一页时要直接省略这个字段。
+3. 识图请求的 `question` 字段**不能**带 `Content-Type`。.NET 的 `StringContent` 默认会加
+   `text/plain; charset=utf-8`，服务端看到它只做"上传"，回 `{"success":true,"uuid":...}` 让服务端自己的模型再调
+   `image_to_text`；去掉这个头才会直接返回 `{"success":true,"text":"..."}` 描述。
 
 **行走还没在真机上验证过。** 速度指令只在运控处于走路模式（workmode 2）时才有意义；
 如果状态接口里 `workMode` 是 30（失能）或其他值，`self.robot.walk` 不会让机器人动。
@@ -122,7 +136,7 @@ curl -X POST http://192.168.55.1:5031/api/robot/stop
     "Enabled": true,
     "JpegQuality": 80,
     "FrameTimeoutMs": 3000,
-    "ExplainUrl": "http://api.xiaozhi.me/mcp/vision/explain",
+    "ExplainUrl": "http://api.xiaozhi.me/vision/explain",
     "ExplainToken": ""
   },
 
@@ -162,7 +176,7 @@ curl -X POST http://192.168.55.1:5031/api/robot/stop
 - `InputGainDb`：采集增益，默认 +18 dB。机器人头顶麦克风远场电平很低（1–2 m 约 −34 dBFS），
   不加增益服务端识别不出来。近距离大声说话时峰值会接近满幅，必要时调到 +12 dB。
 - `BumiCamera`：`Enabled` 控制是否订阅摄像头；`JpegQuality` 是 JPEG 质量；`ExplainUrl` / `ExplainToken`
-  是识图接口（默认小智识图接口，令牌按官方文档在机器人本地填写）。只有用户请求拍照时才复制一帧，
+  是识图接口（默认小智的 `http://api.xiaozhi.me/vision/explain`，无需令牌）。只有用户请求拍照时才复制一帧，
   平时不占用额外 CPU。
 - `BumiMotion`：**默认关闭**。只有把 `Enabled` 改成 `true` 并重启服务，语音、手柄和 `/api/robot/move`
   才会真正发运动指令；关闭时工具照常注册，但只回复"运动已禁用"。

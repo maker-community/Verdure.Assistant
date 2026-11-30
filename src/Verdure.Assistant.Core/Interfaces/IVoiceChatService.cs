@@ -41,6 +41,12 @@ public interface IVoiceChatService : IDisposable
     event EventHandler<ListeningMode>? ListeningModeChanged;
 
     /// <summary>
+    /// 服务端下发识图接口（MCP initialize 的 capabilities.vision）时触发。
+    /// 拍照识图用它拿 URL 与会话令牌，避免把地址写死。
+    /// </summary>
+    event EventHandler<Verdure.Assistant.Core.Events.VisionCapabilityEventArgs>? VisionCapabilityReceived;
+
+    /// <summary>
     /// 初始化服务
     /// </summary>
     /// <param name="config">配置</param>

@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Verdure.Assistant.Core.Events;
 using Verdure.Assistant.Core.Interfaces;
 using Verdure.Assistant.Core.Services.MCP;
 
@@ -11,12 +12,15 @@ namespace Verdure.Assistant.Bumi;
 /// <remarks>
 /// <see cref="McpServer"/> 注册进容器还不够，必须有人往里加工具；服务端建立会话后会发 <c>tools/list</c>，
 /// 这里注册的工具就出现在列表里，大模型才能调用。
+/// 识图接口不写死：服务端在 MCP <c>initialize</c> 里下发 <c>capabilities.vision</c>（URL + 会话令牌），
+/// 这里收到后转给 <see cref="McpCameraDevice"/>。
 /// 注册放在后台服务里，避免初始化异常拖住整个进程启动。
 /// </remarks>
 internal sealed class BumiToolRegistrationService : BackgroundService
 {
     private readonly McpServer _mcpServer;
     private readonly BumiMotionService _motion;
+    private readonly IVoiceChatService _voiceChat;
     private readonly IImageCaptureService? _capture;
     private readonly IVisionService? _vision;
     private readonly BumiCameraOptions _cameraOptions;
@@ -24,9 +28,13 @@ internal sealed class BumiToolRegistrationService : BackgroundService
     private readonly ILogger<BumiToolRegistrationService> _logger;
     private readonly List<IDisposable> _devices = new();
 
+    private McpCameraDevice? _camera;
+    private VisionCapabilityEventArgs? _pendingVision;
+
     public BumiToolRegistrationService(
         McpServer mcpServer,
         BumiMotionService motion,
+        IVoiceChatService voiceChat,
         IOptions<BumiCameraOptions> cameraOptions,
         ILoggerFactory loggerFactory,
         ILogger<BumiToolRegistrationService> logger,
@@ -35,6 +43,7 @@ internal sealed class BumiToolRegistrationService : BackgroundService
     {
         _mcpServer = mcpServer;
         _motion = motion;
+        _voiceChat = voiceChat;
         _cameraOptions = cameraOptions.Value;
         _loggerFactory = loggerFactory;
         _logger = logger;
@@ -46,6 +55,8 @@ internal sealed class BumiToolRegistrationService : BackgroundService
     {
         try
         {
+            _voiceChat.VisionCapabilityReceived += OnVisionCapability;
+
             if (_cameraOptions.Enabled && _capture is not null)
             {
                 var camera = new McpCameraDevice(
@@ -54,7 +65,13 @@ internal sealed class BumiToolRegistrationService : BackgroundService
                     _capture,
                     _vision);
                 camera.SetExplainUrl(_cameraOptions.ExplainUrl, _cameraOptions.ExplainToken);
+                _camera = camera;
                 _devices.Add(camera);
+
+                if (_pendingVision is not null)
+                {
+                    camera.SetExplainUrl(_pendingVision.Url, _pendingVision.Token ?? string.Empty);
+                }
 
                 // 基类在构造期间就注册工具，那时 Name 还是空的，留下一个 self..get_device_status；
                 // 机器人也没有可截的屏幕，分辨率也是硬件固定的，这两个工具一并去掉，
@@ -68,18 +85,7 @@ internal sealed class BumiToolRegistrationService : BackgroundService
                     new McpPropertyList(),
                     _ => Task.FromResult(new McpReturnValue { Value = camera.GetDeviceStatusJson() }));
 
-                if (string.IsNullOrWhiteSpace(_cameraOptions.ExplainUrl))
-                {
-                    _logger.LogWarning("未配置识图接口（BumiCamera:ExplainUrl），拍照可用但 take_photo 无法识图");
-                }
-                else if (string.IsNullOrWhiteSpace(_cameraOptions.ExplainToken))
-                {
-                    _logger.LogWarning(
-                        "识图接口没有配置令牌（BumiCamera:ExplainToken），take_photo 的识图请求很可能被拒绝；" +
-                        "令牌按官方文档在机器人上配置，不要提交进仓库");
-                }
-
-                _logger.LogInformation("已注册拍照识图工具 self.camera.*（识图接口 {Url}）", _cameraOptions.ExplainUrl);
+                _logger.LogInformation("已注册拍照识图工具 self.camera.*（识图接口等服务器下发）");
             }
 
             var robot = new RobotMotionMcpDevice(
@@ -106,8 +112,24 @@ internal sealed class BumiToolRegistrationService : BackgroundService
         return Task.CompletedTask;
     }
 
+    /// <summary>连接建立后服务端会下发识图接口；拿到的 URL/令牌优先于配置里的默认值。</summary>
+    private void OnVisionCapability(object? sender, VisionCapabilityEventArgs e)
+    {
+        _pendingVision = e;
+        var camera = _camera;
+        if (camera is null)
+        {
+            return;
+        }
+
+        camera.SetExplainUrl(e.Url, e.Token ?? string.Empty);
+        _logger.LogInformation("拍照识图接口已切换为服务端下发的地址：{Url}", e.Url);
+    }
+
     public override Task StopAsync(CancellationToken cancellationToken)
     {
+        _voiceChat.VisionCapabilityReceived -= OnVisionCapability;
+
         foreach (var device in _devices)
         {
             try

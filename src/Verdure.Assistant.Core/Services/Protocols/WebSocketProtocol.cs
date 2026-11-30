@@ -402,15 +402,24 @@ public static class WebSocketProtocol
     /// <returns>MCP工具列表请求消息JSON字符串</returns>
     public static string CreateMcpToolsListResponseMessage(string? sessionId, int id, List<SimpleMcpTool> mcpTools, string? nextCursor = null)
     {
-        var payload = new
+        // nextCursor 必须"缺省"而不是 null：实测（api.tenclass.net）给 null 时服务端会当成
+        // "还有下一页" 无限重发 tools/list，并且每发一次就把同一批工具再注册一遍，
+        // 最后报 "Duplicate tool names" 并丢掉 tools/call 的结果。
+        var result = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            jsonrpc = "2.0",
-            result = new
-            {
-                tools = mcpTools,
-                nextCursor = nextCursor
-            },
-            id = id
+            ["tools"] = mcpTools
+        };
+
+        if (!string.IsNullOrEmpty(nextCursor))
+        {
+            result["nextCursor"] = nextCursor;
+        }
+
+        var payload = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = id,
+            ["result"] = result
         };
 
         var jsonString = JsonSerializer.Serialize(payload, JsonOptions);

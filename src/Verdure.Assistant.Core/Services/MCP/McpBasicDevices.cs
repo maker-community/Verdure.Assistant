@@ -596,6 +596,57 @@ public class McpCameraDevice : McpIoTDevice
         _ => ex.Message
     };
 
+    /// <summary>
+    /// 小智识图接口返回的是 <c>{"success":true,"text":"..."}</c>，直接回传整段 JSON 会被念出来；
+    /// 这里取 <c>text</c>。不是 JSON（自定义接口直接回正文）就原样返回。
+    /// </summary>
+    /// <summary>
+    /// 从小智识图接口的响应里取可直接朗读的文字；取不到返回 <c>null</c>。
+    /// </summary>
+    /// <remarks>
+    /// 实测（2026-11-30）该接口有两种回答：
+    /// <list type="bullet">
+    /// <item>匿名请求：<c>{"success":true,"text":"...描述..."}</c>，可直接念。</item>
+    /// <item>带会话令牌：只回 <c>{"success":true,"uuid":"...","message":"Please call the tool `image_to_text` ..."}</c>，
+    /// 意思是让服务端自己的大模型再调一次 <c>image_to_text</c>。设备端没有这个工具，拿到 uuid 也没用。</item>
+    /// </list>
+    /// 所以先按带令牌的方式问，拿不到 <c>text</c> 时再匿名问一次（匿名请求会直接给描述）。
+    /// 不是 JSON（自定义接口直接回正文）就按纯文本返回。
+    /// </remarks>
+    private static string? ExtractExplanation(string body)
+    {
+        try
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(body);
+            if (document.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object)
+            {
+                return body;
+            }
+
+            var root = document.RootElement;
+            if (root.TryGetProperty("text", out var text) && text.ValueKind == System.Text.Json.JsonValueKind.String)
+            {
+                var value = text.GetString();
+                if (!string.IsNullOrWhiteSpace(value))
+                {
+                    return value;
+                }
+            }
+
+            if (root.TryGetProperty("error", out var error) && error.ValueKind == System.Text.Json.JsonValueKind.String)
+            {
+                return $"识图服务返回错误：{error.GetString()}";
+            }
+
+            return null;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            // 不是 JSON，按纯文本处理
+            return string.IsNullOrWhiteSpace(body) ? null : body;
+        }
+    }
+
     private async Task<string> ExplainWithXiaoZhiAsync(string question)
     {
         if (string.IsNullOrEmpty(_explainUrl))
@@ -605,45 +656,30 @@ public class McpCameraDevice : McpIoTDevice
 
         try
         {
-            // 构建multipart/form-data请求 - 对应ESP32的实现
-            var boundary = "----CAMERA_BOUNDARY_" + Guid.NewGuid().ToString("N");
-            var content = new MultipartFormDataContent(boundary);
-
-            // 添加问题字段
-            content.Add(new StringContent(question), "question");
-
-            // 添加图片文件
-            var imageContent = new ByteArrayContent(_lastCapturedImage);
-            imageContent.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(_lastCapturedMime ?? "image/jpeg");
-            content.Add(imageContent, "file", "camera.jpg");
-
-            // 设置请求头 - 对应ESP32的设备ID和客户端ID
-            var request = new HttpRequestMessage(HttpMethod.Post, _explainUrl)
+            var withToken = !string.IsNullOrEmpty(_explainToken);
+            var body = await PostExplainAsync(question, withToken).ConfigureAwait(false);
+            var explanation = ExtractExplanation(body);
+            if (explanation != null)
             {
-                Content = content
-            };
-
-            // 添加认证头
-            if (!string.IsNullOrEmpty(_explainToken))
-            {
-                request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _explainToken);
+                _deviceLogger?.LogInformation("照片AI分析成功，图片大小: {Size} bytes", _lastCapturedImage!.Length);
+                return explanation;
             }
 
-            // 发送请求
-            var response = await _httpClient.SendAsync(request);
+            if (withToken)
+            {
+                // 服务端要求它自己的模型再调 image_to_text；设备端拿不到结果，改匿名请求直接要描述。
+                _deviceLogger?.LogInformation("带令牌的识图只返回 uuid，改匿名请求直接取描述");
+                var anonymous = await PostExplainAsync(question, includeToken: false).ConfigureAwait(false);
+                var anonymousExplanation = ExtractExplanation(anonymous);
+                if (anonymousExplanation != null)
+                {
+                    return anonymousExplanation;
+                }
 
-            if (response.IsSuccessStatusCode)
-            {
-                var result = await response.Content.ReadAsStringAsync();
-                _deviceLogger?.LogInformation("照片AI分析成功，图片大小: {Size} bytes", _lastCapturedImage.Length);
-                return result;
+                return anonymous;
             }
-            else
-            {
-                var errorMsg = $"AI分析请求失败，状态码: {response.StatusCode}";
-                _deviceLogger?.LogWarning(errorMsg);
-                return errorMsg;
-            }
+
+            return body;
         }
         catch (Exception ex)
         {
@@ -651,6 +687,45 @@ public class McpCameraDevice : McpIoTDevice
             _deviceLogger?.LogError(ex, "AI分析异常");
             return errorMsg;
         }
+    }
+
+    /// <summary>把小智识图接口的 POST 发出去；非 2xx 直接返回一句可读的错误。</summary>
+    private async Task<string> PostExplainAsync(string question, bool includeToken)
+    {
+        // 构建multipart/form-data请求 - 对应ESP32的实现
+        var boundary = "----CAMERA_BOUNDARY_" + Guid.NewGuid().ToString("N");
+        using var content = new MultipartFormDataContent(boundary);
+
+        // 实测定下的关键细节：question 这一段**不能**带 Content-Type。
+        // .NET 默认会加 text/plain; charset=utf-8，服务端看到它就只做"上传"，回
+        // {"success":true,"uuid":...} 让服务端自己的模型再调 image_to_text；不带时才会直接回 text 描述。
+        var questionContent = new StringContent(question);
+        questionContent.Headers.ContentType = null;
+        content.Add(questionContent, "question");
+
+        var imageContent = new ByteArrayContent(_lastCapturedImage!);
+        imageContent.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(_lastCapturedMime ?? "image/jpeg");
+        content.Add(imageContent, "file", "camera.jpg");
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, _explainUrl)
+        {
+            Content = content
+        };
+
+        if (includeToken && !string.IsNullOrEmpty(_explainToken))
+        {
+            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _explainToken);
+        }
+
+        using var response = await _httpClient.SendAsync(request).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            var errorMsg = $"AI分析请求失败，状态码: {response.StatusCode}";
+            _deviceLogger?.LogWarning(errorMsg);
+            return errorMsg;
+        }
+
+        return await response.Content.ReadAsStringAsync().ConfigureAwait(false);
     }
 
     protected override void Dispose(bool disposing)

@@ -47,6 +47,7 @@ app.MapGet("/", () => Results.Ok(new
         "POST /api/voicechat/auto-mode",
         "POST /api/voicechat/disconnect",
         "GET  /api/robot/status",
+        "GET  /api/robot/camera/snapshot",
         "POST /api/robot/move",
         "POST /api/robot/stop"
     }
@@ -80,6 +81,25 @@ app.MapPost("/api/robot/stop", (BumiMotionService motion) =>
 {
     motion.Stop("HTTP 请求");
     return Results.Ok(new { message = "已停止。" });
+});
+
+// 诊断用：直接取一张当前画面（JPEG）。不经过大模型，方便确认摄像头通路是否正常。
+app.MapGet("/api/robot/camera/snapshot", async (IImageCaptureService? capture, CancellationToken cancellationToken) =>
+{
+    if (capture is not BumiCameraCaptureService camera)
+    {
+        return Results.NotFound(new { error = "摄像头未启用" });
+    }
+
+    try
+    {
+        var image = await camera.CaptureAsync(ImageCaptureSource.Camera, cancellationToken);
+        return Results.File(image.Data, image.MimeType);
+    }
+    catch (ImageCaptureException ex)
+    {
+        return Results.Json(new { error = ex.Message }, statusCode: 503);
+    }
 });
 
 app.MapControllers();
