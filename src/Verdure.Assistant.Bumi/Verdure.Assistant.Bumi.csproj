@@ -8,6 +8,9 @@
   <ItemGroup>
     <PackageReference Include="Noetix.Sdk.Bumi" />
     <PackageReference Include="Microsoft.Extensions.Hosting.Systemd" />
+    <!-- 摄像头帧 YUYV → JPEG（只在拍照时用，不参与音频路径） -->
+    <PackageReference Include="SkiaSharp" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux" />
   </ItemGroup>
 
   <ItemGroup>

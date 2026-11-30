@@ -7,7 +7,7 @@
 | | Verdure.Assistant.Api | Verdure.Assistant.Bumi |
 |---|---|---|
 | 音频设备 | 运行程序的机器声卡（SoundFlow） | 布米机器人的麦克风/扬声器 |
-| 机器人相关服务 | 显示屏、WiFi 配网、表情动作 | 无 |
+| 机器人相关服务 | 显示屏、WiFi 配网、表情动作 | 拍照识图（`self.camera.*`）、运动（`self.robot.*`） |
 | 典型部署 | 树莓派 / PC | 机器人本体（aarch64） |
 
 ## 前置条件
@@ -22,11 +22,12 @@
 
 原生库是 aarch64 Linux 的，所以在 Windows / x64 上：
 
-- ✅ 服务能正常启动，`GET /` 与 `GET /api/voicechat/status` 都可用，方便调接口和前端。
+- ✅ 服务能正常启动，`GET /`、`GET /api/voicechat/status` 与 `GET /api/robot/status` 都可用，方便调接口和前端。
 - ❌ 任何真正碰音频的调用（`initialize` / `start`）会返回
   `500 ... Unable to load DLL 'noetix_bumi_c'`，这是预期行为，不是配置写错。
+- ❌ `POST /api/robot/move` 会返回"运动控制器初始化失败：Unable to load DLL…"；拍照会返回"订阅摄像头失败"。
 
-要听到声音必须在机器人上跑。
+要听到声音、让机器人动，必须在机器人上跑。
 
 ## 本地运行
 
@@ -50,6 +51,9 @@ dotnet run --project src/Verdure.Assistant.Bumi
 | POST | `/api/voicechat/interrupt` | 打断当前说话 |
 | POST | `/api/voicechat/auto-mode` | 开关自动对话模式 |
 | POST | `/api/voicechat/disconnect` | 断开与服务端的连接 |
+| GET | `/api/robot/status` | 运动状态（是否启用/移动/就绪、workmode）与摄像头帧计数 |
+| POST | `/api/robot/move` | 手动测试行走：`{"direction":"forward","seconds":1,"speedPercent":50}` |
+| POST | `/api/robot/stop` | 立刻停车，任何时候都可用 |
 
 示例：
 
@@ -65,7 +69,34 @@ curl -X POST http://192.168.55.1:5031/api/voicechat/send-text \
 # 开始收音对话，说完停下
 curl -X POST http://192.168.55.1:5031/api/voicechat/start
 curl -X POST http://192.168.55.1:5031/api/voicechat/stop
+
+# 机器人与视觉（需要机器人、需要 Motion.Enabled=true）
+curl http://192.168.55.1:5031/api/robot/status
+curl -X POST http://192.168.55.1:5031/api/robot/move \
+     -H "Content-Type: application/json" -d '{"direction":"forward","seconds":1,"speedPercent":30}'
+curl -X POST http://192.168.55.1:5031/api/robot/stop
 ```
+
+## 语音能做什么：MCP 工具
+
+服务端大模型通过 WebSocket 的 `tools/list` / `tools/call` 调用下面这些工具，注册在 `BumiToolRegistrationService`：
+
+| 工具 | 作用 |
+|---|---|
+| `self.camera.capture` | 拍一张照片（不分析），返回尺寸与时间 |
+| `self.camera.take_photo` | 拍一张照片并交给识图接口回答 `question`（用户说"你看到了什么"时调用） |
+| `self.robot.walk` | 走一小段或原地转身：`direction`（forward/backward/left/right/turn_left/turn_right）、`seconds`（1–3）、`speed_percent`（10–100） |
+| `self.robot.stop` | 立刻停车 |
+| `self.robot.get_device_status` | 运动状态（是否启用、是否移动、workmode、最近错误） |
+
+拍照用的是**脱敏视频流**（640×480 / 30 fps / YUYV422）：EDU 算力板机型上原始流是 0 帧，而且脱敏流的人脸已经打码，
+所以能做"这是什么/桌上有什么"，**不能**做人脸识别。识图接口在 `BumiCamera:ExplainUrl`，
+令牌在 `BumiCamera:ExplainToken`（按官方文档在机器人本地填写，不要提交）。
+
+**行走还没在真机上验证过。** 速度指令只在运控处于走路模式（workmode 2）时才有意义；
+如果状态接口里 `workMode` 是 30（失能）或其他值，`self.robot.walk` 不会让机器人动。
+切换工作模式（`ControlCmd.Walk` 等预设动作）目前没有做，流程与风险见
+[motion-test.md](https://github.com/maker-community/noetix_sdk_bumi_csharp/blob/main/docs/motion-test.md) 的 6.2、6.5 节。
 
 ## 配置
 
@@ -85,6 +116,30 @@ curl -X POST http://192.168.55.1:5031/api/voicechat/stop
     "MuteBuiltInAgent": true,
     "MuteAudioCue": true,
     "RestoreOnExit": true
+  },
+
+  "BumiCamera": {
+    "Enabled": true,
+    "JpegQuality": 80,
+    "FrameTimeoutMs": 3000,
+    "ExplainUrl": "http://api.xiaozhi.me/mcp/vision/explain",
+    "ExplainToken": ""
+  },
+
+  "BumiMotion": {
+    "Enabled": false,
+    "MaxLinear": 0.25,
+    "MaxTurn": 0.35,
+    "MaxDurationSeconds": 1.5,
+    "MaxHoldSeconds": 10,
+    "PublishHz": 100,
+    "Gamepad": {
+      "Enabled": false,
+      "DevicePath": "/dev/input/js0",
+      "DeadmanButton": 5,
+      "Deadzone": 0.15,
+      "MaxLinear": 0.2
+    }
   }
 }
 ```
@@ -106,6 +161,26 @@ curl -X POST http://192.168.55.1:5031/api/voicechat/stop
   250 Hz 高通 + −6 dB 时机身小喇叭最干净；音量 120 是折中值。
 - `InputGainDb`：采集增益，默认 +18 dB。机器人头顶麦克风远场电平很低（1–2 m 约 −34 dBFS），
   不加增益服务端识别不出来。近距离大声说话时峰值会接近满幅，必要时调到 +12 dB。
+- `BumiCamera`：`Enabled` 控制是否订阅摄像头；`JpegQuality` 是 JPEG 质量；`ExplainUrl` / `ExplainToken`
+  是识图接口（默认小智识图接口，令牌按官方文档在机器人本地填写）。只有用户请求拍照时才复制一帧，
+  平时不占用额外 CPU。
+- `BumiMotion`：**默认关闭**。只有把 `Enabled` 改成 `true` 并重启服务，语音、手柄和 `/api/robot/move`
+  才会真正发运动指令；关闭时工具照常注册，但只回复"运动已禁用"。
+  `MaxLinear` / `MaxTurn` / `MaxDurationSeconds` / `MaxHoldSeconds` 在代码里还有硬上限
+  （0.5 / 0.6 / 3 秒 / 30 秒），配置写大也不会越界。`Gamepad.Enabled` 打开后才启用手柄，
+  轴号请先用 `jstest --event /dev/input/js0` 核对再改；deadman 键松开即停。
+
+## 安全（让机器人动之前先读）
+
+- 运动默认关闭。打开前确认机器人**系好安全带（吊架/安全绳）、周围清空、手边有急停**。
+- 每条语音指令最多 3 秒、速度有硬上限，到点自动发零速度；`POST /api/robot/stop` 任何时候都能停。
+- 手柄必须按住 deadman 键才动；松开、接收器掉线或 1 秒没有数据都会立刻停。
+- 运控进入保护模式（workmode 26）时运动服务会自己停车并打告警，此时先检查机器人姿态，
+  不要靠软件"恢复"。
+- 只用 `HighController`（工厂步态 + 速度指令），没有用 `LowController` 直接控关节。
+- 真机验证必须有人盯着做，参考
+  [motion-test.md](https://github.com/maker-community/noetix_sdk_bumi_csharp/blob/main/docs/motion-test.md)
+  的流程与安全要求。
 
 ## 部署到机器人
 
@@ -193,4 +268,10 @@ journalctl -u verdure-assistant-bumi -f
   不需要重采样。
 - `send-text` 依赖官方协议的 `listen state=detect`，服务端目前只把它当唤醒词上报，
   对任意文本不一定有回应；要稳定"让机器人说指定的话"需要本地 TTS。
+- **拍照的 JPEG 编码用 SkiaSharp**（Linux 原生资产）。机器人上如果 `libSkiaSharp.so` 加载失败，
+  拍照会报"订阅摄像头失败 / JPEG 编码失败"，语音对话不受影响；必要时换
+  `SkiaSharp.NativeAssets.Linux.NoDependencies`（不需要 fontconfig）再发布。
+- **运动与媒体在同一个进程里**：`libnoetix_bumi_c.so` 里同时编了 `high.cpp` 与 `media.cpp`，
+  所以 `HighController`（运动）和 `MediaController`（音频/视频）可以共存；`LowController` 在另一个库里，
+  本服务不使用。
 - 本项目只是替换音频设备，语音协议、状态机、打断逻辑都在 `Verdure.Assistant.Core`。

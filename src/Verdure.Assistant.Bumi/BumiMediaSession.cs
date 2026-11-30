@@ -43,6 +43,15 @@ public sealed class BumiMediaSession : IDisposable
         }
     }
 
+    /// <summary>
+    /// 在 <c>Init</c> 之前设置 DDS 配置；幂等。
+    /// </summary>
+    /// <remarks>
+    /// CYCLONEDDS_URI 必须在 Init 之前设置，而 Linux 上环境变量传不到原生代码，只能用 SetDdsConfig。
+    /// 运动控制器（HighController）在同一个进程里、另一个控制器实例上初始化，也要先看到这份配置。
+    /// </remarks>
+    public void ConfigureDds() => NoetixSdk.SetDdsConfig(_options.DdsConfigPath);
+
     private void EnsureInitialized()
     {
         lock (_gate)
@@ -53,8 +62,7 @@ public sealed class BumiMediaSession : IDisposable
                 return;
             }
 
-            // CYCLONEDDS_URI 必须在 Init 之前设置；Linux 上环境变量传不到原生代码，只能用 SetDdsConfig。
-            NoetixSdk.SetDdsConfig(_options.DdsConfigPath);
+            ConfigureDds();
 
             var media = MediaController.Instance;
             if (!media.Init())
