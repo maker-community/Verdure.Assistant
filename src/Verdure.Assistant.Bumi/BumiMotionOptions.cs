@@ -13,6 +13,12 @@ public sealed class BumiMotionOptions
     /// <summary>运动总开关。默认关闭；关闭时所有运动指令都只返回一句提示，不调用 SDK。</summary>
     public bool Enabled { get; set; }
 
+    /// <summary>
+    /// 模拟模式：不碰 SDK，但工具照常"成功"，把指令写进日志并返回模拟结果。
+    /// 用来在没有运动条件（或调试语音链路）时验证大模型到底发了什么指令。
+    /// </summary>
+    public bool DryRun { get; set; }
+
     /// <summary>前进/后退/平移的速度上限（<c>PublishCmd</c> 的 x、y）。硬上限 0.5。</summary>
     public double MaxLinear { get; set; } = 0.25;
 
@@ -43,8 +49,11 @@ public sealed class BumiMotionOptions
 /// </remarks>
 public sealed class BumiGamepadOptions
 {
-    /// <summary>是否启用右手柄遥控；还需要 <see cref="BumiMotionOptions.Enabled"/> 一起打开。</summary>
+    /// <summary>是否启用手柄；启用后即使运动总开关关闭也会读取并打印按键/摇杆数据。</summary>
     public bool Enabled { get; set; }
+
+    /// <summary>只监听不驱动：读手柄、打日志、更新状态接口，但永远不发运动指令。</summary>
+    public bool MonitorOnly { get; set; }
 
     public string DevicePath { get; set; } = "/dev/input/js0";
 
@@ -57,8 +66,8 @@ public sealed class BumiGamepadOptions
     /// <summary>左右平移用的轴，默认左摇杆 X。</summary>
     public int StrafeAxis { get; set; } = 0;
 
-    /// <summary>转身用的轴，默认右摇杆 X。</summary>
-    public int TurnAxis { get; set; } = 2;
+    /// <summary>转身用的轴。实测这台 Xbox 手柄（xone 驱动）是 3（右摇杆 X）：2/5 是扳机，静止时在 ±32767。</summary>
+    public int TurnAxis { get; set; } = 3;
 
     /// <summary>多数手柄向上推是负值，所以前进轴默认取反。</summary>
     public bool InvertForward { get; set; } = true;

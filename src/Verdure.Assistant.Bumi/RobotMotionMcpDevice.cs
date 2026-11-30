@@ -72,9 +72,11 @@ public sealed class RobotMotionMcpDevice : McpIoTDevice
 
                 return new McpReturnValue
                 {
-                    Value = outcome.Success
-                        ? $"已让机器人{direction}，{seconds} 秒后自动停下。"
-                        : outcome.Message
+                    Value = !outcome.Success
+                        ? outcome.Message
+                        : _motion.DryRun && !_motion.Enabled
+                            ? outcome.Message
+                            : $"已让机器人{direction}，{seconds} 秒后自动停下。"
                 };
             });
 
@@ -100,6 +102,7 @@ public sealed class RobotMotionMcpDevice : McpIoTDevice
         return JsonSerializer.Serialize(new
         {
             enabled = status.Enabled,
+            dry_run = status.DryRun,
             moving = status.Moving,
             ready = status.Ready,
             work_mode = status.WorkMode,

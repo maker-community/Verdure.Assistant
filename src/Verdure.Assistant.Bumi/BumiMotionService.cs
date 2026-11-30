@@ -59,6 +59,8 @@ public sealed class BumiMotionService : IAsyncDisposable
 
     public bool Enabled => _options.Enabled;
 
+    public bool DryRun => _options.DryRun;
+
     public bool IsMoving => _moving;
 
     public MotionStatus Status
@@ -69,6 +71,7 @@ public sealed class BumiMotionService : IAsyncDisposable
             {
                 return new MotionStatus(
                     _options.Enabled,
+                    _options.DryRun,
                     _moving,
                     _initTask is { IsCompletedSuccessfully: true } ready && ready.Result,
                     _lastError,
@@ -88,12 +91,21 @@ public sealed class BumiMotionService : IAsyncDisposable
             return MotionOutcome.Failed(error);
         }
 
+        var capped = RobotMotionCommand.LimitDuration(duration, HardMaxDurationSeconds);
+
+        // 模拟模式：只记录、只回话，不碰原生 SDK，也不初始化运控。
+        if (!_options.Enabled)
+        {
+            RecordSimulated(lx, ly, lz, capped);
+            return MotionOutcome.Ok(
+                $"（模拟）已记录运动指令 x={lx:0.00} y={ly:0.00} z={lz:0.00}，{capped.TotalSeconds:0.0} 秒；没有向机器人发送任何指令。");
+        }
+
         if (!await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false))
         {
             return MotionOutcome.Failed(_lastError);
         }
 
-        var capped = RobotMotionCommand.LimitDuration(duration, HardMaxDurationSeconds);
         lock (_gate)
         {
             if (_disposed)
@@ -121,6 +133,11 @@ public sealed class BumiMotionService : IAsyncDisposable
         if (!TryLimitVelocity(x, y, z, out var lx, out var ly, out var lz, out var error))
         {
             return MotionOutcome.Failed(error);
+        }
+
+        if (!_options.Enabled)
+        {
+            return MotionOutcome.Ok("（模拟）");
         }
 
         if (Status is not { Ready: true })
@@ -257,10 +274,10 @@ public sealed class BumiMotionService : IAsyncDisposable
     private bool TryLimitVelocity(
         double x, double y, double z, out double lx, out double ly, out double lz, out string error)
     {
-        if (!_options.Enabled)
+        if (!_options.Enabled && !_options.DryRun)
         {
             lx = ly = lz = 0;
-            error = "运动控制已禁用（BumiMotion:Enabled=false），没有执行任何动作。";
+            error = "运动控制已禁用（BumiMotion:Enabled=false），没有执行任何动作。若只想验证语音链路，可打开 BumiMotion:DryRun。";
             return false;
         }
 
@@ -381,6 +398,22 @@ public sealed class BumiMotionService : IAsyncDisposable
         }
     }
 
+    /// <summary>模拟模式：把指令记到状态里（不置 moving、不起 100 Hz 发布循环）。</summary>
+    private void RecordSimulated(double x, double y, double z, TimeSpan duration)
+    {
+        lock (_gate)
+        {
+            _x = x;
+            _y = y;
+            _z = z;
+            _lastError = string.Empty;
+        }
+
+        _logger.LogInformation(
+            "（模拟）运动指令：x={X:0.00} y={Y:0.00} z={Z:0.00}，{Seconds:0.0} 秒（未发送给机器人）",
+            x, y, z, duration.TotalSeconds);
+    }
+
     private void SetError(string message)
     {
         lock (_gate)
@@ -438,6 +471,7 @@ public sealed class BumiMotionService : IAsyncDisposable
 /// <summary>运动服务对外暴露的状态，供 <c>GET /api/robot/status</c> 使用。</summary>
 public readonly record struct MotionStatus(
     bool Enabled,
+    bool DryRun,
     bool Moving,
     bool Ready,
     string LastError,

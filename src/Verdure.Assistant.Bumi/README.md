@@ -51,10 +51,11 @@ dotnet run --project src/Verdure.Assistant.Bumi
 | POST | `/api/voicechat/interrupt` | 打断当前说话 |
 | POST | `/api/voicechat/auto-mode` | 开关自动对话模式 |
 | POST | `/api/voicechat/disconnect` | 断开与服务端的连接 |
-| GET | `/api/robot/status` | 运动状态（是否启用/移动/就绪、workmode）与摄像头帧计数 |
+| GET | `/api/robot/status` | 运动状态（是否启用/模拟/移动/就绪、workmode）与摄像头帧计数 |
+| GET | `/api/robot/gamepad` | 手柄实时快照：是否连接、轴/按键原始值、deadman、映射后的速度 |
+| GET | `/api/robot/camera/snapshot` | 诊断用：直接返回一张当前画面（JPEG），不经过大模型 |
 | POST | `/api/robot/move` | 手动测试行走：`{"direction":"forward","seconds":1,"speedPercent":50}` |
 | POST | `/api/robot/stop` | 立刻停车，任何时候都可用 |
-| GET | `/api/robot/camera/snapshot` | 诊断用：直接返回一张当前画面（JPEG），不经过大模型 |
 
 示例：
 
@@ -142,6 +143,7 @@ curl -X POST http://192.168.55.1:5031/api/robot/stop
 
   "BumiMotion": {
     "Enabled": false,
+    "DryRun": false,
     "MaxLinear": 0.25,
     "MaxTurn": 0.35,
     "MaxDurationSeconds": 1.5,
@@ -149,8 +151,12 @@ curl -X POST http://192.168.55.1:5031/api/robot/stop
     "PublishHz": 100,
     "Gamepad": {
       "Enabled": false,
+      "MonitorOnly": false,
       "DevicePath": "/dev/input/js0",
       "DeadmanButton": 5,
+      "ForwardAxis": 1,
+      "StrafeAxis": 0,
+      "TurnAxis": 3,
       "Deadzone": 0.15,
       "MaxLinear": 0.2
     }
@@ -180,9 +186,43 @@ curl -X POST http://192.168.55.1:5031/api/robot/stop
   平时不占用额外 CPU。
 - `BumiMotion`：**默认关闭**。只有把 `Enabled` 改成 `true` 并重启服务，语音、手柄和 `/api/robot/move`
   才会真正发运动指令；关闭时工具照常注册，但只回复"运动已禁用"。
+  `DryRun: true` 是**模拟模式**：SDK 完全不碰，工具照常返回成功并打日志（`（模拟）运动指令 x=… y=… z=…`），
+  用来验证"语音 → 大模型 → 工具"这条链路到底发了什么。
   `MaxLinear` / `MaxTurn` / `MaxDurationSeconds` / `MaxHoldSeconds` 在代码里还有硬上限
   （0.5 / 0.6 / 3 秒 / 30 秒），配置写大也不会越界。`Gamepad.Enabled` 打开后才启用手柄，
   轴号请先用 `jstest --event /dev/input/js0` 核对再改；deadman 键松开即停。
+
+### 手柄：先监听，再驱动
+
+`BumiMotion:Gamepad:Enabled=true` 后，**即使 `BumiMotion:Enabled=false` 也会读取手柄**，
+只是不进驱动分支。此时可以用 `Gamepad:MonitorOnly=true` 明确"只听不驱"，并配合：
+
+```bash
+curl http://192.168.55.1:5031/api/robot/gamepad
+```
+
+日志里会打印原始值与映射结果（按键变化立即打印，摇杆 250 ms 节流、变化超过阈值才打印）：
+
+```text
+手柄按键 RB（#5）按下
+手柄摇杆 LX=0 LY=-32767 LT=32767 RX=0 RY=0 RT=-32767 DX=0 DY=0 | 使能键 5 RB=按住 | 映射 x=0.20 y=0.00 z=0.00（监听模式，不驱动）
+```
+
+**实测这台 Xbox 手柄（xone 驱动，`Microsoft Xbox Controller`）的轴号**：
+
+| 轴 | 含义 | 静止值 |
+|---|---|---|
+| 0 | 左摇杆 X | 0 |
+| 1 | 左摇杆 Y（向上为负） | 0 |
+| 2 | LT 扳机 | 32767 |
+| 3 | 右摇杆 X | 0 |
+| 4 | 右摇杆 Y | 0 |
+| 5 | RT 扳机 | -32767 |
+| 6/7 | 十字键 X/Y | 0 |
+
+按键 0–3 = A/B/X/Y，4 = LB，5 = RB（默认 deadman），6 = Back，7 = Start，8 = Guide。
+所以默认映射是 `ForwardAxis=1`、`StrafeAxis=0`、`TurnAxis=3`；扳机（2/5）不要映射，
+它们静止时在极值上，误配会让机器人一直动。
 
 ## 安全（让机器人动之前先读）
 

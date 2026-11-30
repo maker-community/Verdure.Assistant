@@ -127,6 +127,12 @@ public class McpProperty
 
     public void SetValue(object? value)
     {
+        // 工具参数可能来自 JSON-RPC（JsonElement）或进程内调用（CLR 值）。
+        // 以前直接存 JsonElement，GetValue<string>() 只能 Convert.ChangeType，拿不到真实字符串；
+        // 更早的实现甚至存 GetRawText()，字符串会带着引号（"forward" → "\"forward\""），方向/枚举类参数全解析失败。
+        // 这里统一转成 CLR 值。
+        value = Normalize(value);
+
         // 范围检查（针对整数类型）
         if (Type == McpPropertyType.Integer && value is int intValue)
         {
@@ -134,6 +140,7 @@ public class McpProperty
             {
                 throw new ArgumentException($"Value {intValue} is below minimum allowed: {MinValue.Value}");
             }
+
             if (MaxValue.HasValue && intValue > MaxValue.Value)
             {
                 throw new ArgumentException($"Value {intValue} exceeds maximum allowed: {MaxValue.Value}");
@@ -142,6 +149,20 @@ public class McpProperty
 
         Value = value;
     }
+
+    private static object? Normalize(object? value) => value switch
+    {
+        System.Text.Json.JsonElement element => element.ValueKind switch
+        {
+            System.Text.Json.JsonValueKind.String => element.GetString(),
+            System.Text.Json.JsonValueKind.Number => element.TryGetInt32(out var integer) ? integer : element.GetDouble(),
+            System.Text.Json.JsonValueKind.True => true,
+            System.Text.Json.JsonValueKind.False => false,
+            System.Text.Json.JsonValueKind.Null => null,
+            _ => element.GetRawText(),
+        },
+        _ => value,
+    };
 
     public T? GetValue<T>()
     {

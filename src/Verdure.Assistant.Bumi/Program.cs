@@ -23,7 +23,8 @@ builder.Services.Configure<BumiMotionOptions>(builder.Configuration.GetSection("
 builder.Services.AddSingleton<IImageCaptureService, BumiCameraCaptureService>();
 builder.Services.AddSingleton<BumiMotionService>();
 builder.Services.AddHostedService<BumiToolRegistrationService>();
-builder.Services.AddHostedService<GamepadTeleopService>();
+builder.Services.AddSingleton<GamepadTeleopService>();
+builder.Services.AddHostedService(provider => provider.GetRequiredService<GamepadTeleopService>());
 
 builder.Services.AddSingleton<IVoiceChatService, VoiceChatService>();
 builder.Services.AddHostedService<BumiVoiceChatBootstrapService>();
@@ -47,6 +48,7 @@ app.MapGet("/", () => Results.Ok(new
         "POST /api/voicechat/auto-mode",
         "POST /api/voicechat/disconnect",
         "GET  /api/robot/status",
+        "GET  /api/robot/gamepad",
         "GET  /api/robot/camera/snapshot",
         "POST /api/robot/move",
         "POST /api/robot/stop"
@@ -82,6 +84,8 @@ app.MapPost("/api/robot/stop", (BumiMotionService motion) =>
     motion.Stop("HTTP 请求");
     return Results.Ok(new { message = "已停止。" });
 });
+
+app.MapGet("/api/robot/gamepad", (GamepadTeleopService gamepad) => Results.Ok(gamepad.Snapshot));
 
 // 诊断用：直接取一张当前画面（JPEG）。不经过大模型，方便确认摄像头通路是否正常。
 app.MapGet("/api/robot/camera/snapshot", async (IImageCaptureService? capture, CancellationToken cancellationToken) =>

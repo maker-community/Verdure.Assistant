@@ -297,7 +297,7 @@ public class McpServer
                         {
                             foreach (var prop in argsElement.EnumerateObject())
                             {
-                                arguments[prop.Name] = prop.Value.GetRawText();
+                                arguments[prop.Name] = prop.Value.Clone();
                             }
                         }
 
