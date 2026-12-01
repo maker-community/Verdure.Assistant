@@ -99,9 +99,9 @@ internal sealed class BumiToolRegistrationService : BackgroundService
                 _mcpServer.GetTools().Count,
                 string.Join(", ", _mcpServer.GetTools().Select(tool => tool.Name)));
 
-            if (!_motion.Enabled)
+            if (!_motion.Enabled && !_motion.DryRun)
             {
-                _logger.LogWarning("运动工具已注册，但 BumiMotion:Enabled=false，调用只会返回“运动已禁用”");
+                _logger.LogInformation("本服务未启用真实运动控制；移动和预设动作工具会拒绝请求，语音对话不受影响");
             }
         }
         catch (Exception ex)

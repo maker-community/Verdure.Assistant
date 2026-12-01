@@ -9,14 +9,14 @@ namespace Verdure.Assistant.Bumi.Tests;
 
 public class RobotMotionMcpDeviceTests
 {
-    private static (McpServer Server, RobotMotionMcpDevice Device) Create(bool enabled)
+    private static (McpServer Server, RobotMotionMcpDevice Device) Create(bool enabled, bool dryRun = false)
     {
         var media = new BumiMediaSession(
             Options.Create(new BumiAudioOptions { DdsConfigPath = "config/dds.xml" }),
             NullLogger<BumiMediaSession>.Instance);
         var motion = new BumiMotionService(
             media,
-            Options.Create(new BumiMotionOptions { Enabled = enabled }),
+            Options.Create(new BumiMotionOptions { Enabled = enabled, DryRun = dryRun }),
             NullLogger<BumiMotionService>.Instance);
         var server = new McpServer(NullLogger<McpServer>.Instance);
         var device = new RobotMotionMcpDevice(server, motion, NullLogger<RobotMotionMcpDevice>.Instance);
@@ -36,19 +36,42 @@ public class RobotMotionMcpDeviceTests
         Assert.Contains("self.robot.get_device_status", names);
     }
 
-    [Fact]
-    public async Task Walk_refuses_to_move_when_motion_is_disabled()
+    [Theory]
+    [InlineData("self.robot.walk", "direction", "forward")]
+    [InlineData("self.robot.action", "action", "swing")]
+    public async Task Disabled_motion_reports_a_tool_error_scoped_to_this_service(string tool, string parameter, string value)
     {
         var (server, _) = Create(enabled: false);
 
-        var result = await server.CallToolAsync("self.robot.walk", new Dictionary<string, object>
+        var result = await server.CallToolAsync(tool, new Dictionary<string, object>
         {
-            ["direction"] = Json("\"forward\""),
-            ["seconds"] = Json("2"),
-            ["speed_percent"] = Json("50"),
+            [parameter] = value,
         });
 
-        Assert.Contains("禁用", result);
+        using var document = JsonDocument.Parse(result);
+        var reply = document.RootElement;
+        Assert.True(reply.GetProperty("isError").GetBoolean());
+        var text = reply.GetProperty("content")[0].GetProperty("text").GetString();
+        Assert.Contains("本语音助手服务未启用真实运动控制", text);
+        Assert.Contains("本次未向机器人发送运动指令", text);
+        Assert.Contains("不影响语音对话", text);
+    }
+
+    [Theory]
+    [InlineData("self.robot.walk", "direction", "forward")]
+    [InlineData("self.robot.action", "action", "swing")]
+    public async Task Dry_run_reports_simulation_instead_of_physical_execution(string tool, string parameter, string value)
+    {
+        var (server, _) = Create(enabled: false, dryRun: true);
+
+        var result = await server.CallToolAsync(tool, new Dictionary<string, object> { [parameter] = value });
+
+        using var document = JsonDocument.Parse(result);
+        var reply = document.RootElement;
+        Assert.False(reply.GetProperty("isError").GetBoolean());
+        var text = reply.GetProperty("content")[0].GetProperty("text").GetString();
+        Assert.Contains("模拟", text);
+        Assert.Contains("没有向机器人发送任何指令", text);
     }
 
     [Fact]

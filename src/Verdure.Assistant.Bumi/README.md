@@ -92,6 +92,13 @@ curl -X POST http://192.168.55.1:5031/api/robot/stop
 | `self.robot.stop` | 立刻停车 |
 | `self.robot.get_device_status` | 运动状态（是否启用、是否移动、workmode、最近错误） |
 
+运动工具返回的是本服务对这一次请求的处理结果。关闭真实运动且未开模拟时，移动和动作请求返回工具错误，
+不会发送运动指令，但语音对话仍可用。模拟结果会明确标明「模拟」；真实请求被接受也不代表已经观察到机器人移动。
+
+Motion tool results apply only to the current request in this service. If both real motion and dry-run mode are off,
+move and action requests return a tool error without sending a motion command. Voice chat is unaffected. Dry-run
+results are labeled as simulated, and accepting a real request does not confirm physical movement.
+
 拍照用的是**脱敏视频流**（640×480 / 30 fps / YUYV422）：EDU 算力板机型上原始流是 0 帧，而且脱敏流的人脸已经打码，
 所以能做"这是什么/桌上有什么"，**不能**做人脸识别。
 

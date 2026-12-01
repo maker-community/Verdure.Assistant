@@ -11,10 +11,13 @@ namespace Verdure.Assistant.Bumi;
 /// 工具名写死成 <c>self.robot.</c> 前缀：基类构造函数里就会调用 <see cref="McpIoTDevice.RegisterTools"/>，
 /// 那时 <c>Name</c> 还没赋值。
 /// 所有指令都会经过 <see cref="BumiMotionService"/> 的限幅与自动停车；
-/// <c>BumiMotion:Enabled=false</c> 时只返回一句说明，不碰 SDK。
+/// <c>BumiMotion:Enabled=false</c> 时不碰运动 SDK；有模拟配置时返回模拟结果。
 /// </remarks>
 public sealed class RobotMotionMcpDevice : McpIoTDevice
 {
+    private const string MotionDisabledMessage =
+        "本语音助手服务未启用真实运动控制，本次未向机器人发送运动指令。这不影响语音对话，也不代表机器人不能通过其他方式运动。";
+
     private readonly BumiMotionService _motion;
 
     public RobotMotionMcpDevice(McpServer mcpServer, BumiMotionService motion, ILogger<RobotMotionMcpDevice>? logger = null)
@@ -61,6 +64,7 @@ public sealed class RobotMotionMcpDevice : McpIoTDevice
                     };
                 }
 
+                EnsureMotionRequestAllowed();
                 var seconds = Math.Clamp(ReadInt(properties, "seconds", 1), 1, 3);
                 var speed = Math.Clamp(ReadInt(properties, "speed_percent", 80), 1, 100) / 100.0;
 
@@ -68,17 +72,7 @@ public sealed class RobotMotionMcpDevice : McpIoTDevice
                     .MoveAsync(x * speed, y * speed, z * speed, TimeSpan.FromSeconds(seconds))
                     .ConfigureAwait(false);
 
-                SetState("moving", outcome.Success);
-                SetState("last_error", outcome.Success ? string.Empty : outcome.Message);
-
-                return new McpReturnValue
-                {
-                    Value = !outcome.Success
-                        ? outcome.Message
-                        : _motion.DryRun && !_motion.Enabled
-                            ? outcome.Message
-                            : $"已让机器人{direction}，{seconds} 秒后自动停下。"
-                };
+                return ReportOutcome(outcome, $"本服务已接受移动请求（{direction}），未确认实际位移。");
             });
 
         _mcpServer.AddTool(
@@ -100,10 +94,9 @@ public sealed class RobotMotionMcpDevice : McpIoTDevice
                     };
                 }
 
+                EnsureMotionRequestAllowed();
                 var outcome = await _motion.PerformActionAsync(action).ConfigureAwait(false);
-                SetState("moving", false);
-                SetState("last_error", outcome.Success ? string.Empty : outcome.Message);
-                return new McpReturnValue { Value = outcome.Message };
+                return ReportOutcome(outcome, $"本服务已接受动作请求（{RobotActionCatalog.ToName(action)}），未确认实际执行。");
             });
 
         _mcpServer.AddTool(
@@ -118,6 +111,24 @@ public sealed class RobotMotionMcpDevice : McpIoTDevice
             });
     }
 
+    private void EnsureMotionRequestAllowed()
+    {
+        if (!_motion.Enabled && !_motion.DryRun)
+        {
+            throw new InvalidOperationException(MotionDisabledMessage);
+        }
+    }
+
+    private McpReturnValue ReportOutcome(MotionOutcome outcome, string acceptedMessage)
+    {
+        if (!outcome.Success)
+        {
+            throw new InvalidOperationException(outcome.Message);
+        }
+
+        return _motion.DryRun && !_motion.Enabled ? outcome.Message : acceptedMessage;
+    }
+
     private string GetStatusJson()
     {
         var status = _motion.Status;
@@ -129,6 +140,7 @@ public sealed class RobotMotionMcpDevice : McpIoTDevice
         {
             enabled = status.Enabled,
             dry_run = status.DryRun,
+            scope = "仅表示本语音助手服务的运动控制状态，不表示语音对话或机器人的整体状态。",
             moving = status.Moving,
             action_pending = status.ActionPending,
             ready = status.Ready,
