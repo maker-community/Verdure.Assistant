@@ -109,32 +109,27 @@ curl -X POST http://192.168.55.1:5031/api/robot/stop
    `text/plain; charset=utf-8`，服务端看到它只做"上传"，回 `{"success":true,"uuid":...}` 让服务端自己的模型再调
    `image_to_text`；去掉这个头才会直接返回 `{"success":true,"text":"..."}` 描述。
 
-**行走还没在真机上验证过。** 速度指令只在运控处于走路模式（workmode 2）时才有意义；
-如果状态接口里 `workMode` 是 30（失能）或其他值，`self.robot.walk` 不会让机器人动。
-切换工作模式（`ControlCmd.Walk` 等预设动作）目前没有做，流程与风险见
-[motion-test.md](https://github.com/maker-community/noetix_sdk_bumi_csharp/blob/main/docs/motion-test.md) 的 6.2、6.5 节。
-
-### 实测：高层 `publish_cmd` 的速度指令不会让这台机器人迈步（2026-12-01）
+**行走已在真机上验证（2026-12-01）**，但这台机器人有**速度死区**：小速度只调重心、不迈步。
 
 按官方 `example_high.cpp` 的写法（`x = axes[1]`、`z = axes[0]`、`y = 0`，先发一次
-`ControlCmd.Walk` 再持续发 `Default + 速度`）在机器人上实测：
+`ControlCmd.Walk` 再持续发 `Default + 速度`）实测：
 
-| 指令 | workmode | 关节最大位移 |
-|---|---|---|
-| `x=0.20`（前进） | 2 | 0.028–0.066 rad（约 2–4°，只是站立平衡的微调） |
-| `z=±0.30`（转身） | 2 | 0.04–0.07 rad，肉眼可见轻微晃动 |
-| `ControlCmd.Swing`（挥手） | 2 → 8 → 2 | 1.7 rad |
+| 指令 | workmode | 关节最大位移 | 现象 |
+|---|---|---|---|
+| `x=0.20` | 2 | 0.028–0.066 rad | 只有站立平衡的微调，不迈步 |
+| `x=0.30` | 2 | 约 0.03 rad | 同上 |
+| **`x=0.50`** | 2 | **0.351 rad（约 20°）** | **真的向前走了几步** |
+| `z=±0.30` | 2 | 0.04–0.07 rad | 轻微晃动（转身同样有死区） |
+| `ControlCmd.Swing` | 2 → 8 → 2 | 1.7 rad | 挥手 |
 
-也就是说：**高层接口收到了速度，也只是"重心微调"，不会迈步**。官方示例
-`examples/cpp/example_policy.cpp` 里的行走是用 **`LowController` + ONNX 策略**
-（`policy/policy.onnx`，注释里叫 WALK ONNX）自己算关节目标实现的，不是高层速度指令。
+结论：
 
-本服务用不了那条路的直接原因：`HighController` 与 `LowController` **不能链接进同一个库**
-（全局符号重复），而语音服务所在的 `libnoetix_bumi_c.so` 已经同时包含 media + high。
-
-要让机器人真的走，需要**单独的 walker 进程**（low 库 + `policy.onnx`），语音服务通过
-stdin / 本地 socket / HTTP 把速度传给它。这属于新工程，且必须在真机上调参与安全验证。
-
+- 高层速度指令就是官方的“前进后退”，**不需要单独的 walker 进程**（官方 `example_policy.cpp` 的
+  ONNX 策略是另一条低层路线，这里用不上）。
+- 低于约 0.3–0.35 只会调重心。所以 `MaxLinear` / `Gamepad.MaxLinear` 默认 0.45、
+  语音工具 `speed_percent` 默认 80。**想走得短就调小 `seconds`，不要把速度调低**——那样看起来像没反应。
+- 速度指令只在运控处于走路模式（workmode 2）时有效；`workMode` 是 30（失能）或 26（保护）时
+  运动服务会拒绝动作并打告警。
 
 ## 配置
 

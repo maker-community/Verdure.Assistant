@@ -59,7 +59,19 @@ public class BumiMotionDryRunTests
     [Fact]
     public async Task Dry_run_still_clamps_the_requested_speed()
     {
-        var motion = Create(enabled: false, dryRun: true);
+        var media = new BumiMediaSession(
+            Options.Create(new BumiAudioOptions { DdsConfigPath = "config/dds.xml" }),
+            NullLogger<BumiMediaSession>.Instance);
+        var motion = new BumiMotionService(
+            media,
+            Options.Create(new BumiMotionOptions
+            {
+                Enabled = false,
+                DryRun = true,
+                MaxLinear = 0.25,
+                MaxTurn = 0.35,
+            }),
+            NullLogger<BumiMotionService>.Instance);
 
         await motion.MoveAsync(5, -5, 5, TimeSpan.FromSeconds(30));
 

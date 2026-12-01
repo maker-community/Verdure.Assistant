@@ -73,7 +73,7 @@ app.MapPost("/api/robot/move", async (RobotMoveRequest request, BumiMotionServic
     }
 
     var seconds = Math.Clamp(request.Seconds ?? 1, 1, 3);
-    var speed = Math.Clamp(request.SpeedPercent ?? 50, 1, 100) / 100.0;
+    var speed = Math.Clamp(request.SpeedPercent ?? 80, 1, 100) / 100.0;
     var outcome = await motion.MoveAsync(x * speed, y * speed, z * speed, TimeSpan.FromSeconds(seconds), cancellationToken);
     return outcome.Success
         ? Results.Ok(new { message = outcome.Message })

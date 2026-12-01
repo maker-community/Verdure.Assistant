@@ -42,12 +42,13 @@ public sealed class RobotMotionMcpDevice : McpIoTDevice
         _mcpServer.AddTool(
             "self.robot.walk",
             "让机器人走一小段路或原地转身，到时间会自动停下。当用户说“往前走一点”“后退”“往左转”“向右走几步”时调用。" +
-            "每次最多走 3 秒；用户要更远就连续调用几次。打招呼/挥手/欢呼/握手请用 self.robot.action。",
+            "每次最多走 3 秒；用户要更远就连续调用几次。打招呼/挥手/欢呼/握手请用 self.robot.action。" +
+            "注意：speed_percent 低于 60 时这台机器人通常只调重心、不会真的迈步，所以正常请用 80~100。",
             new McpPropertyList
             {
                 new("direction", McpPropertyType.String, "方向：forward（前进）、backward（后退）、left（左平移）、right（右平移）、turn_left（左转）、turn_right（右转）"),
                 new("seconds", 1, 1, 3, "持续时间（秒），默认 1，最多 3"),
-                new("speed_percent", 50, 10, 100, "速度百分比（相对服务端配置的安全上限），默认 50"),
+                new("speed_percent", 80, 10, 100, "速度百分比（相对服务端配置的安全上限），默认 80；低于 60 可能不迈步"),
             },
             async properties =>
             {
@@ -61,7 +62,7 @@ public sealed class RobotMotionMcpDevice : McpIoTDevice
                 }
 
                 var seconds = Math.Clamp(ReadInt(properties, "seconds", 1), 1, 3);
-                var speed = Math.Clamp(ReadInt(properties, "speed_percent", 50), 1, 100) / 100.0;
+                var speed = Math.Clamp(ReadInt(properties, "speed_percent", 80), 1, 100) / 100.0;
 
                 var outcome = await _motion
                     .MoveAsync(x * speed, y * speed, z * speed, TimeSpan.FromSeconds(seconds))

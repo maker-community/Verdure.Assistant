@@ -19,8 +19,15 @@ public sealed class BumiMotionOptions
     /// </summary>
     public bool DryRun { get; set; }
 
-    /// <summary>前进/后退/平移的速度上限（<c>PublishCmd</c> 的 x、y）。硬上限 0.5。</summary>
-    public double MaxLinear { get; set; } = 0.25;
+    /// <summary>
+    /// 前进/后退/平移的速度上限（<c>PublishCmd</c> 的 x、y）。硬上限 0.5。
+    /// </summary>
+    /// <remarks>
+    /// 实测（2026-12-01，Bumi EDU）：workmode 2 下 <c>x=0.2</c> 只有 0.03–0.07 rad 的关节微动（只调重心、不迈步），
+    /// <c>x=0.5</c> 时关节位移 0.35 rad（约 20°）并真的向前走了几步。所以默认取接近满速的 0.45，
+    /// **速度太小等于机器人不动**，这是这台机器人的行走死区，不是指令没发出去。
+    /// </remarks>
+    public double MaxLinear { get; set; } = 0.45;
 
     /// <summary>转身速度上限（<c>PublishCmd</c> 的 z）。硬上限 0.6。</summary>
     public double MaxTurn { get; set; } = 0.35;
@@ -102,9 +109,9 @@ public sealed class BumiGamepadOptions
     public double Deadzone { get; set; } = 0.15;
 
     /// <summary>手柄的速度上限，通常比语音更小。</summary>
-    public double MaxLinear { get; set; } = 0.2;
+    public double MaxLinear { get; set; } = 0.45;
 
-    public double MaxTurn { get; set; } = 0.3;
+    public double MaxTurn { get; set; } = 0.4;
 
     /// <summary>每次采样把运动窗口往后延这么久；松手或接收器掉线后最多这么久就停。</summary>
     public int HoldMs { get; set; } = 400;
