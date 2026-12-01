@@ -202,8 +202,10 @@ curl -X POST http://192.168.55.1:5031/api/robot/stop
 - `BumiCamera`：`Enabled` 控制是否订阅摄像头；`JpegQuality` 是 JPEG 质量；`ExplainUrl` / `ExplainToken`
   是识图接口（默认小智的 `http://api.xiaozhi.me/vision/explain`，无需令牌）。只有用户请求拍照时才复制一帧，
   平时不占用额外 CPU。
-- `BumiMotion`：**默认关闭**。只有把 `Enabled` 改成 `true` 并重启服务，语音、手柄和 `/api/robot/move`
-  才会真正发运动指令；关闭时工具照常注册，但只回复"运动已禁用"。
+- `BumiMotion`：仓库的开发配置默认关闭真实运动和手柄（`Enabled: false`、`Gamepad.Enabled: false`）。
+  真机测试仅在设备端开启，不要把设备配置提交回仓库。
+  The checked-in development configuration disables both real motion and gamepad input. Enable them only on the robot
+  for supervised testing, and do not commit the device configuration.
   `DryRun: true` 是**模拟模式**：SDK 完全不碰，工具照常返回成功并打日志（`（模拟）运动指令 x=… y=… z=…`），
   用来验证"语音 → 大模型 → 工具"这条链路到底发了什么。
   `MaxLinear` / `MaxTurn` / `MaxDurationSeconds` / `MaxHoldSeconds` 在代码里还有硬上限
@@ -289,7 +291,8 @@ curl http://192.168.55.1:5031/api/robot/gamepad
 
 ## 安全（让机器人动之前先读）
 
-- 运动默认关闭。打开前确认机器人**系好安全带（吊架/安全绳）、周围清空、手边有急停**。
+- 启用运动的测试配置只能在有人员监护的隔离场地使用。确认机器人**系好安全带（吊架/安全绳）、周围清空、手边有急停**，不要对外暴露运动接口。
+  Use the motion-enabled test configuration only in a controlled, supervised area with a harness, clear surroundings, and a physical emergency stop. Do not expose the motion endpoints externally.
 - 每条语音指令最多 3 秒、速度有硬上限，到点自动发零速度；`POST /api/robot/stop` 任何时候都能停。
 - 手柄必须按住 deadman 键才动；松开、接收器掉线或 1 秒没有数据都会立刻停并零速站定。
 - 组合键（RB+A/B/X/Y）只在摇杆回中时响应，且动作执行期间锁住摇杆。
@@ -353,6 +356,44 @@ sudo bash ~/bumi-api/deploy/install-systemd.sh
 # 3) 之后
 systemctl status verdure-assistant-bumi
 journalctl -u verdure-assistant-bumi -f
+```
+
+### 真机部署配置 / On-device deployment settings
+
+升级程序时先备份并保留设备上的 `~/bumi-api/appsettings.json`，不要用发布包里的开发配置覆盖它。
+在有现场监护和物理急停的测试场地，仅在设备上的配置合并以下键，保留其余音频、DDS 和手柄映射配置。
+
+Back up and retain `~/bumi-api/appsettings.json` when updating the binaries. On the robot only, merge these keys for
+supervised hardware testing with a physical emergency stop. Preserve the existing audio, DDS, and controller mappings.
+
+```json
+{
+  "Urls": "http://127.0.0.1:5031",
+  "BumiMotion": {
+    "Enabled": true,
+    "DryRun": false,
+    "Gamepad": {
+      "Enabled": true,
+      "MonitorOnly": false
+    }
+  }
+}
+```
+
+运动 HTTP 接口没有鉴权。确认 systemd 的监听配置也只绑定 `127.0.0.1:5031`，再重启服务。
+以下检查只读取状态，不发动作指令：确认 `motion.enabled` 为 `true`、`motion.dryRun` 为 `false`，
+手柄 `enabled`、`connected` 为 `true`，且 `monitorOnly` 为 `false`。
+
+The motion HTTP endpoints are unauthenticated. Ensure the systemd URL settings also bind only to `127.0.0.1:5031`
+before restarting. The checks below are read-only: verify `motion.enabled` is `true`, `motion.dryRun` is `false`, and
+the gamepad reports `enabled` and `connected` as `true` and `monitorOnly` as `false`.
+
+```bash
+sudo systemctl restart verdure-assistant-bumi
+systemctl is-active verdure-assistant-bumi
+ss -ltn 'sport = :5031'
+curl -fsS http://127.0.0.1:5031/api/robot/status
+curl -fsS http://127.0.0.1:5031/api/robot/gamepad
 ```
 
 服务用 `Type=notify`（程序里调了 `UseSystemd()`），systemd 会等 HTTP 端口就绪才算启动完成。
