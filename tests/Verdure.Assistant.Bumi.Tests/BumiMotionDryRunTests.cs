@@ -67,4 +67,56 @@ public class BumiMotionDryRunTests
         Assert.Equal(-0.25, motion.Status.Y, precision: 3);
         Assert.Equal(0.35, motion.Status.Z, precision: 3);
     }
+
+    [Fact]
+    public async Task Dry_run_accepts_a_preset_action_without_touching_the_robot()
+    {
+        var motion = Create(enabled: false, dryRun: true);
+
+        var outcome = await motion.PerformActionAsync(Noetix.Sdk.Bumi.ControlCmd.Swing);
+
+        Assert.True(outcome.Success);
+        Assert.Contains("模拟", outcome.Message);
+        Assert.False(motion.Status.Moving);
+        Assert.False(motion.Status.ActionPending);
+    }
+
+    [Fact]
+    public async Task Disabled_without_dry_run_refuses_actions()
+    {
+        var motion = Create(enabled: false, dryRun: false);
+
+        var outcome = await motion.PerformActionAsync(Noetix.Sdk.Bumi.ControlCmd.Cheer);
+
+        Assert.False(outcome.Success);
+        Assert.Contains("禁用", outcome.Message);
+    }
+
+    [Theory]
+    [InlineData(Noetix.Sdk.Bumi.ControlCmd.Start)]
+    [InlineData(Noetix.Sdk.Bumi.ControlCmd.Switch)]
+    [InlineData(Noetix.Sdk.Bumi.ControlCmd.Dance)]
+    [InlineData(Noetix.Sdk.Bumi.ControlCmd.FallToStand)]
+    public async Task Refuses_actions_outside_the_safe_catalog_even_in_dry_run(Noetix.Sdk.Bumi.ControlCmd action)
+    {
+        var motion = Create(enabled: false, dryRun: true);
+
+        var outcome = await motion.PerformActionAsync(action);
+
+        Assert.False(outcome.Success);
+        Assert.Contains("不是可触发的预设动作", outcome.Message);
+    }
+
+    [Fact]
+    public void Stop_and_settle_clears_velocity_without_sdk_access()
+    {
+        var motion = Create(enabled: false, dryRun: true);
+
+        motion.StopAndSettle("断联");
+
+        Assert.False(motion.Status.Moving);
+        Assert.Equal(0, motion.Status.X);
+        Assert.Equal(0, motion.Status.Y);
+        Assert.Equal(0, motion.Status.Z);
+    }
 }

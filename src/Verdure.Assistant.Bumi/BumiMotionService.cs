@@ -27,6 +27,7 @@ public sealed class BumiMotionService : IAsyncDisposable
     private const int MinPublishIntervalMs = 2;
     private const int StopBurstMs = 300;
     private const int ProtectionWorkMode = 26;
+    private const int DisabledWorkMode = 30;
     private const int InitRetryMs = 30_000;
 
     private readonly BumiMediaSession _media;
@@ -42,10 +43,26 @@ public sealed class BumiMotionService : IAsyncDisposable
     private double _y;
     private double _z;
     private volatile bool _moving;
+
+    /// <summary>待下发/已排期的动作。官方语义：动作要在连续的 Default 流里发一次。</summary>
+    private readonly Queue<ScheduledAction> _actions = new();
+
+    /// <summary>发布流要保持到什么时候（停车余量、动作执行窗口都靠它）。</summary>
+    private long _streamUntilTicks;
+
+    /// <summary>动作窗口结束时间，只用于状态展示。</summary>
+    private long _actionUntilTicks;
+
     private bool _statusSubscribed;
     private bool _disposed;
     private string _lastError = string.Empty;
     private int _workMode = -1;
+
+    // 驱动诊断：关节位置快照，用来判断运控有没有真的在动
+    private readonly double[] _motorPos = new double[RobotHardwareStatus.MotorCount];
+    private readonly double[] _motorBaseline = new double[RobotHardwareStatus.MotorCount];
+    private readonly object _diagGate = new();
+    private long _lastDiagTicks;
 
     public BumiMotionService(
         BumiMediaSession media,
@@ -63,6 +80,10 @@ public sealed class BumiMotionService : IAsyncDisposable
 
     public bool IsMoving => _moving;
 
+    /// <summary>预热：打开运动时在后台把运控初始化好，别等第一次指令才初始化（那会让头几秒的手柄输入全部落空）。</summary>
+    public Task<bool> WarmUpAsync(CancellationToken cancellationToken = default) =>
+        EnsureInitializedAsync(cancellationToken);
+
     public MotionStatus Status
     {
         get
@@ -73,6 +94,7 @@ public sealed class BumiMotionService : IAsyncDisposable
                     _options.Enabled,
                     _options.DryRun,
                     _moving,
+                    _actions.Count > 0 || Environment.TickCount64 < _actionUntilTicks,
                     _initTask is { IsCompletedSuccessfully: true } ready && ready.Result,
                     _lastError,
                     _workMode,
@@ -117,11 +139,18 @@ public sealed class BumiMotionService : IAsyncDisposable
             _y = ly;
             _z = lz;
             _stopAtTicks = Environment.TickCount64 + (long)capped.TotalMilliseconds;
+            if (!_moving)
+            {
+                CaptureMotorBaseline();
+                PrimeWalkLocked();
+            }
+
             _moving = true;
             StartLoopLocked();
+
+            _logger.LogInformation("运动指令：x={X:0.00} y={Y:0.00} z={Z:0.00}，{Seconds:0.0} 秒", lx, ly, lz, capped.TotalSeconds);
         }
 
-        _logger.LogInformation("运动指令：x={X:0.00} y={Y:0.00} z={Z:0.00}，{Seconds:0.0} 秒", lx, ly, lz, capped.TotalSeconds);
         return MotionOutcome.Ok($"已执行运动指令，持续 {capped.TotalSeconds:0.0} 秒后自动停止。");
     }
 
@@ -142,6 +171,12 @@ public sealed class BumiMotionService : IAsyncDisposable
 
         if (Status is not { Ready: true })
         {
+            // 还没初始化过（刚启动就推摇杆）：后台补一次，下一次采样就能动。
+            if (_options.Enabled && _initTask is null or { IsCompleted: true })
+            {
+                _ = Task.Run(() => EnsureInitializedAsync(CancellationToken.None), CancellationToken.None);
+            }
+
             return MotionOutcome.Failed(_lastError.Length > 0 ? _lastError : "运动控制器未就绪。");
         }
 
@@ -157,6 +192,12 @@ public sealed class BumiMotionService : IAsyncDisposable
             _y = ly;
             _z = lz;
             _stopAtTicks = Environment.TickCount64 + Math.Min(holdMs, (int)(HardMaxHoldSeconds * 1000));
+            if (!_moving)
+            {
+                CaptureMotorBaseline();
+                PrimeWalkLocked();
+            }
+
             _moving = true;
             StartLoopLocked();
         }
@@ -184,6 +225,142 @@ public sealed class BumiMotionService : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// 停车并让机器人**站定**：清掉速度与排队中的动作，然后继续发一段零速度的 Default。
+    /// </summary>
+    /// <remarks>
+    /// 用于手柄断联/数据超时这类必须"立刻收住"的场合。零速 Default 能让走路步态收住、原地站住；
+    /// 刻意不发 <see cref="ControlCmd.Start"/> —— 那在 workmode≠30 时是"使能开关"，会把机器人当场失能。
+    /// </remarks>
+    public void StopAndSettle(string reason)
+    {
+        bool publish;
+        lock (_gate)
+        {
+            _actions.Clear();
+            _actionUntilTicks = 0;
+            _moving = false;
+            _x = 0;
+            _y = 0;
+            _z = 0;
+            _stopAtTicks = Environment.TickCount64;
+
+            var settleMs = Math.Clamp(_options.SettleMs, 0, 5000);
+            _streamUntilTicks = Math.Max(_streamUntilTicks, Environment.TickCount64 + settleMs);
+
+            publish = settleMs > 0 && IsReadyLocked();
+            if (publish)
+            {
+                StartLoopLocked();
+            }
+        }
+
+        _logger.LogWarning("停车并站定（{Ms} ms 零速）：{Reason}", _options.SettleMs, reason);
+    }
+
+    /// <summary>
+    /// 触发一个出厂预设动作（挥手/欢呼/握手/擦眼泪）。
+    /// </summary>
+    /// <remarks>
+    /// 官方语义：动作要在**连续的 Default 流里发一次**，然后继续发 Default 直到动作自己结束并回到走路模式。
+    /// 这里先停车、再排期，按实测的时间线发（预流 → 动作一次 → 继续 Default）。
+    /// </remarks>
+    public async Task<MotionOutcome> PerformActionAsync(ControlCmd action, CancellationToken cancellationToken = default)
+    {
+        if (!RobotActionCatalog.IsAllowed(action))
+        {
+            return MotionOutcome.Failed($"动作 {action} 不是可触发的预设动作。可用：{RobotActionCatalog.Names}。");
+        }
+
+        if (!_options.Enabled && !_options.DryRun)
+        {
+            return MotionOutcome.Failed(
+                "运动控制已禁用（BumiMotion:Enabled=false），没有执行任何动作。若只想验证语音链路，可打开 BumiMotion:DryRun。");
+        }
+
+        if (_options.DryRun && !_options.Enabled)
+        {
+            RecordSimulatedAction(action);
+            return MotionOutcome.Ok($"（模拟）已记录动作 {RobotActionCatalog.ToName(action)}；没有向机器人发送任何指令。");
+        }
+
+        if (!await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return MotionOutcome.Failed(_lastError);
+        }
+
+        int workMode;
+        lock (_gate)
+        {
+            workMode = _workMode;
+        }
+
+        if (workMode is ProtectionWorkMode or DisabledWorkMode)
+        {
+            return MotionOutcome.Failed(
+                $"当前 workmode={workMode}（{(workMode == ProtectionWorkMode ? "保护模式" : "失能模式")}），机器人会忽略动作指令。" +
+                "请先确认姿态与安全绳，并在确认安全后再让人工恢复，不要靠软件强行唤醒。");
+        }
+
+        var now = Environment.TickCount64;
+        var preDelay = Math.Clamp(_options.ActionPreDelayMs, 0, 3000);
+        var window = Math.Clamp(_options.ActionLockoutMs, 1000, 15000);
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return MotionOutcome.Failed("服务正在退出，没有执行动作。");
+            }
+
+            // 动作期间不要再发速度，避免和预设动作抢控制权。
+            _moving = false;
+            _x = 0;
+            _y = 0;
+            _z = 0;
+
+            _actions.Enqueue(new ScheduledAction(now + preDelay, action));
+            _actionUntilTicks = now + preDelay + Math.Max(window, RobotActionCatalog.DefaultStreamMs(action));
+            _streamUntilTicks = Math.Max(_streamUntilTicks, _actionUntilTicks);
+            StartLoopLocked();
+        }
+
+        var name = RobotActionCatalog.ToName(action);
+        _logger.LogInformation("动作已排期：{Action}（{Delay} ms 后下发，workmode 当前 {Mode}）", name, preDelay, workMode);
+        return MotionOutcome.Ok($"已让机器人{Describe(name)}，动作执行完会自动回到走路模式。");
+    }
+
+    private static string Describe(string name) => name switch
+    {
+        "swing" => "挥手打招呼",
+        "cheer" => "欢呼",
+        "shake" => "握手",
+        "tear" => "擦眼泪",
+        _ => name,
+    };
+
+    private bool IsReadyLocked() => _initTask is { IsCompletedSuccessfully: true } ready && ready.Result;
+
+    /// <summary>开始驱动时是否要先补一次 <see cref="ControlCmd.Walk"/>（官方 LB+X 的做法）。</summary>
+    private bool ShouldPrimeWalk =>
+        string.Equals(_options.DriveAction, "walk", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>已经补过 Walk，不用每次驱动都重发。</summary>
+    private bool _walkPrimed;
+
+    /// <summary>开始驱动时补一次 Walk：官方示例里它是"进入走路"的开关，光发速度不迈步。</summary>
+    private void PrimeWalkLocked()
+    {
+        if (!ShouldPrimeWalk || _walkPrimed)
+        {
+            return;
+        }
+
+        _walkPrimed = true;
+        _actions.Enqueue(new ScheduledAction(Environment.TickCount64, ControlCmd.Walk));
+        _streamUntilTicks = Math.Max(_streamUntilTicks, Environment.TickCount64 + 1000);
+        _logger.LogInformation("开始驱动：先补一次 ControlCmd.Walk（官方 LB+X 语义）");
+    }
+
     private void StartLoopLocked()
     {
         if (_loopTask is { IsCompleted: false })
@@ -195,7 +372,7 @@ public sealed class BumiMotionService : IAsyncDisposable
     }
 
     /// <summary>
-    /// 持续发布速度，直到停车；停车后补一段零速度脉冲。若停车期间又来了新指令则继续。
+    /// 持续发布：速度 → 零速余量 → 动作 → Default。全部窗口结束、且没有新指令时才退出。
     /// </summary>
     private async Task PublishLoopAsync()
     {
@@ -207,20 +384,64 @@ public sealed class BumiMotionService : IAsyncDisposable
             {
                 while (true)
                 {
-                    double x, y, z;
+                    ControlCmd? dueAction = null;
+                    double x = 0, y = 0, z = 0;
+                    bool active;
+                    bool activeVelocity = false;
+
                     lock (_gate)
                     {
-                        if (!_moving || Environment.TickCount64 >= _stopAtTicks)
+                        var now = Environment.TickCount64;
+                        if (_actions.Count > 0 && _actions.Peek().AtTicks <= now)
                         {
-                            break;
+                            dueAction = _actions.Dequeue().Action;
+                            active = true;
+                        }
+                        else
+                        {
+                            var moving = _moving && now < _stopAtTicks;
+                            active = moving || now < _streamUntilTicks || _actions.Count > 0;
+                            if (moving)
+                            {
+                                x = _x;
+                                y = _y;
+                                z = _z;
+                                activeVelocity = true;
+                            }
+                            else
+                            {
+                                _moving = false;
+                                _x = 0;
+                                _y = 0;
+                                _z = 0;
+                            }
                         }
 
-                        x = _x;
-                        y = _y;
-                        z = _z;
+                        if (!active)
+                        {
+                            _moving = false;
+                            _x = 0;
+                            _y = 0;
+                            _z = 0;
+                        }
                     }
 
-                    high.PublishCmd(x, y, z, ControlCmd.Default);
+                    if (!active)
+                    {
+                        break;
+                    }
+
+                    high.PublishCmd(x, y, z, dueAction ?? ControlCmd.Default);
+                    if (dueAction is { } sent)
+                    {
+                        _logger.LogInformation(
+                            "动作已下发：{Action}（workmode {Mode}）", RobotActionCatalog.ToName(sent), _workMode);
+                    }
+                    else if (x != 0 || y != 0 || z != 0)
+                    {
+                        LogDriveDiagnostics();
+                    }
+
                     await Task.Delay(intervalMs).ConfigureAwait(false);
                 }
 
@@ -232,7 +453,7 @@ public sealed class BumiMotionService : IAsyncDisposable
 
                 lock (_gate)
                 {
-                    if (_moving && Environment.TickCount64 < _stopAtTicks)
+                    if (_moving || _actions.Count > 0 || Environment.TickCount64 < _streamUntilTicks)
                     {
                         continue;
                     }
@@ -386,6 +607,13 @@ public sealed class BumiMotionService : IAsyncDisposable
         try
         {
             _workMode = status.WorkMode;
+
+            // 记录关节位置，驱动期间用它判断"运控到底有没有在动腿"。
+            for (var i = 0; i < RobotHardwareStatus.MotorCount; i++)
+            {
+                _motorPos[i] = status.MotorData[i].Pos;
+            }
+
             if (status.WorkMode == ProtectionWorkMode && _moving)
             {
                 Stop("运控进入保护模式（workmode 26）");
@@ -396,6 +624,53 @@ public sealed class BumiMotionService : IAsyncDisposable
         {
             _logger.LogWarning(ex, "处理硬件状态失败");
         }
+    }
+
+    /// <summary>
+    /// 驱动期间周期性记录关节位移，用来区分"指令没发出去"和"运控收到了但不迈步"。
+    /// </summary>
+    private void LogDriveDiagnostics()
+    {
+        var now = Environment.TickCount64;
+        if (now - _lastDiagTicks < 500)
+        {
+            return;
+        }
+
+        _lastDiagTicks = now;
+
+        double maxDelta = 0;
+        double maxAbs = 0;
+        lock (_diagGate)
+        {
+            for (var i = 0; i < _motorPos.Length; i++)
+            {
+                var delta = Math.Abs(_motorPos[i] - _motorBaseline[i]);
+                if (delta > maxDelta)
+                {
+                    maxDelta = delta;
+                }
+
+                if (Math.Abs(_motorPos[i]) > maxAbs)
+                {
+                    maxAbs = Math.Abs(_motorPos[i]);
+                }
+            }
+        }
+
+        _logger.LogInformation(
+            "驱动诊断：workmode={Mode} 指令 x={X:0.00} y={Y:0.00} z={Z:0.00}，关节最大位移 {Delta:0.000} rad（相对开始驱动时）",
+            _workMode, _x, _y, _z, maxDelta);
+    }
+
+    private void CaptureMotorBaseline()
+    {
+        lock (_diagGate)
+        {
+            Array.Copy(_motorPos, _motorBaseline, _motorPos.Length);
+        }
+
+        _lastDiagTicks = 0;
     }
 
     /// <summary>模拟模式：把指令记到状态里（不置 moving、不起 100 Hz 发布循环）。</summary>
@@ -412,6 +687,12 @@ public sealed class BumiMotionService : IAsyncDisposable
         _logger.LogInformation(
             "（模拟）运动指令：x={X:0.00} y={Y:0.00} z={Z:0.00}，{Seconds:0.0} 秒（未发送给机器人）",
             x, y, z, duration.TotalSeconds);
+    }
+
+    private void RecordSimulatedAction(ControlCmd action)
+    {
+        _logger.LogInformation(
+            "（模拟）动作：{Action}（未发送给机器人）", RobotActionCatalog.ToName(action));
     }
 
     private void SetError(string message)
@@ -473,9 +754,13 @@ public readonly record struct MotionStatus(
     bool Enabled,
     bool DryRun,
     bool Moving,
+    bool ActionPending,
     bool Ready,
     string LastError,
     int WorkMode,
     double X,
     double Y,
     double Z);
+
+/// <summary>排期中的动作：到点后在发布流里发一次。</summary>
+internal readonly record struct ScheduledAction(long AtTicks, Noetix.Sdk.Bumi.ControlCmd Action);

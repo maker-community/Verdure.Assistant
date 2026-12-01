@@ -147,6 +147,8 @@ public sealed class GamepadTeleopService : BackgroundService
 {
     private const int TickMs = 100;
     private const int StaleMs = 1000;
+    private const int IdleWarnMs = 30_000;
+    private const int DeviceCheckMs = 500;
     private const int ReconnectDelayMs = 5000;
     private const int AxisLogIntervalMs = 250;
     private const int AxisLogThreshold = 1500;
@@ -160,14 +162,21 @@ public sealed class GamepadTeleopService : BackgroundService
 
     private readonly BumiMotionService _motion;
     private readonly BumiGamepadOptions _gamepad;
+    private readonly BumiMotionOptions _options;
     private readonly ILogger<GamepadTeleopService> _logger;
     private readonly object _gate = new();
 
     private readonly short[] _loggedAxes = new short[8];
     private readonly bool[] _loggedButtons = new bool[16];
+    private readonly bool[] _previousButtons = new bool[16];
     private GamepadSnapshot _snapshot = GamepadSnapshot.Off;
     private long _lastAxisLogTicks;
+    private long _lastActionTicks;
+    private long _driveLockedUntilTicks;
     private bool _holdFailureLogged;
+    private bool _linkLostLogged;
+    private bool _idleLogged;
+    private bool _driving;
 
     public GamepadTeleopService(
         BumiMotionService motion,
@@ -175,6 +184,7 @@ public sealed class GamepadTeleopService : BackgroundService
         ILogger<GamepadTeleopService> logger)
     {
         _motion = motion;
+        _options = options.Value;
         _gamepad = options.Value.Gamepad;
         _logger = logger;
     }
@@ -193,6 +203,9 @@ public sealed class GamepadTeleopService : BackgroundService
 
     /// <summary>只有明确打开运动且没设成只监听时才真的发指令。</summary>
     private bool CanDrive => _motion.Enabled && !_gamepad.MonitorOnly;
+
+    /// <summary>允许触发组合动作：驱动模式，或模拟模式（DryRun，用来验证语音/手柄链路）。</summary>
+    private bool CanTriggerActions => (_motion.Enabled || _motion.DryRun) && !_gamepad.MonitorOnly;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -270,14 +283,31 @@ public sealed class GamepadTeleopService : BackgroundService
 
             using var device = joystick!;
             var state = new JoystickState();
+            _linkLostLogged = false;
+            _holdFailureLogged = false;
+            _driving = false;
+            Array.Clear(_previousButtons);
             _logger.LogInformation("手柄已连接：{Path}（{Mode}）", _gamepad.DevicePath, CanDrive ? "驱动模式" : "监听模式");
             UpdateSnapshot(_snapshot with { Enabled = true, Connected = true, LastError = null });
 
             var reader = Task.Run(() => ReadEvents(device, state, stoppingToken), CancellationToken.None);
+            var lastDeviceCheck = Environment.TickCount64;
             try
             {
                 while (!stoppingToken.IsCancellationRequested && !reader.IsCompleted)
                 {
+                    // 无线手柄掉线时节点会消失（接收器重新枚举），这是最可靠的断联信号。
+                    var now = Environment.TickCount64;
+                    if (now - lastDeviceCheck >= DeviceCheckMs)
+                    {
+                        lastDeviceCheck = now;
+                        if (!File.Exists(_gamepad.DevicePath))
+                        {
+                            _logger.LogWarning("手柄设备 {Path} 已消失：判定为断联", _gamepad.DevicePath);
+                            break;
+                        }
+                    }
+
                     Apply(state);
                     await Task.Delay(TickMs, stoppingToken).ConfigureAwait(false);
                 }
@@ -288,9 +318,24 @@ public sealed class GamepadTeleopService : BackgroundService
             }
             finally
             {
-                _motion.Stop("手柄遥控结束");
+                // 断联必须先收住：停车 + 零速站定，再谈重连。
+                if (!stoppingToken.IsCancellationRequested)
+                {
+                    if (!_linkLostLogged)
+                    {
+                        _linkLostLogged = true;
+                        _logger.LogWarning("手柄已断联：停车并保持零速站定；重连后需要重新按住 RB 才能继续驱动");
+                    }
+
+                    _motion.StopAndSettle("手柄断联");
+                }
+                else
+                {
+                    _motion.Stop("服务停止");
+                }
+
                 device.Dispose();
-                UpdateSnapshot(_snapshot with { Connected = false });
+                UpdateSnapshot(_snapshot with { Connected = false, Deadman = false, X = 0, Y = 0, Z = 0 });
                 await Task.WhenAny(reader, Task.Delay(1000, CancellationToken.None)).ConfigureAwait(false);
             }
 
@@ -328,19 +373,25 @@ public sealed class GamepadTeleopService : BackgroundService
         var age = Environment.TickCount64 - state.LastEventTicks;
         var command = state.Map(_gamepad);
         var deadman = state.DeadmanPressed(_gamepad);
+        var (axes, buttons) = state.Snapshot();
 
         LogInputChanges(state);
 
         if (age > StaleMs)
         {
-            // 接收器掉线时既没有按键事件也没有 EOF，只能靠"多久没数据"判断。
-            if (CanDrive)
+            // Linux joystick 只在**状态变化**时发事件：手不动、键不按的时候本来就没有数据，
+            // 所以"多久没事件"不能当成断联（早先这么判会把空闲当掉线，还会清掉排期中的动作）。
+            // 真断联靠两件事兜住：reader 结束/报错、设备节点消失（见主循环），
+            // 再加上 Hold 的运动窗口只有 HoldMs，收不到刷新就会自己停。
+            if (CanDrive && age > IdleWarnMs && !_idleLogged)
             {
-                _motion.Stop("手柄数据超时");
+                _idleLogged = true;
+                _logger.LogInformation("手柄已 {Seconds:0} 秒没有事件（空闲，不是断联）", age / 1000.0);
             }
-
-            UpdateSnapshot(Snapshot with { LastEventAgeMs = age, Deadman = false, X = 0, Y = 0, Z = 0 });
-            return;
+        }
+        else
+        {
+            _idleLogged = false;
         }
 
         var snapshot = Snapshot with
@@ -350,9 +401,16 @@ public sealed class GamepadTeleopService : BackgroundService
             X = command.X,
             Y = command.Y,
             Z = command.Z,
-            Axes = state.Snapshot().Axes,
-            Buttons = state.Snapshot().Buttons
+            Axes = axes,
+            Buttons = buttons
         };
+
+        if (CanTriggerActions)
+        {
+            TryTriggerAction(previousButtons: _previousButtons, currentButtons: buttons, command, deadman);
+        }
+
+        Array.Copy(buttons, _previousButtons, buttons.Length);
 
         if (!CanDrive)
         {
@@ -360,21 +418,104 @@ public sealed class GamepadTeleopService : BackgroundService
             return;
         }
 
+        // 动作执行期间禁止驱动：预设动作和速度指令会抢控制权。
+        if (Environment.TickCount64 < Interlocked.Read(ref _driveLockedUntilTicks))
+        {
+            if (_driving)
+            {
+                _driving = false;
+                _logger.LogInformation("停止驱动：动作执行中（{Ms} ms 锁定），忽略摇杆", _options.ActionLockoutMs);
+            }
+
+            _motion.Stop("动作执行中，忽略摇杆");
+            UpdateSnapshot(snapshot);
+            return;
+        }
+
         if (!deadman)
         {
             _motion.Stop("手柄 deadman 键松开");
+            if (_driving)
+            {
+                _driving = false;
+                _logger.LogInformation("停止驱动：RB 松开 / 摇杆回中");
+            }
+
             UpdateSnapshot(snapshot);
             return;
         }
 
         var outcome = _motion.Hold(command.X, command.Y, command.Z);
-        if (!outcome.Success && !_holdFailureLogged)
+        if (!outcome.Success)
         {
-            _holdFailureLogged = true;
-            _logger.LogWarning("手柄运动未生效：{Message}", outcome.Message);
+            if (!_holdFailureLogged)
+            {
+                _holdFailureLogged = true;
+                _logger.LogWarning("手柄运动未生效：{Message}", outcome.Message);
+            }
+            else
+            {
+                _logger.LogDebug("手柄运动仍未生效：{Message}", outcome.Message);
+            }
+        }
+        else if (!_driving)
+        {
+            // 只在开始驱动时打一条，方便确认"摇杆 → 机器人"这条路真的通了。
+            _driving = true;
+            _logger.LogInformation("开始驱动：x={X:0.00} y={Y:0.00} z={Z:0.00}（RB 按住中）", command.X, command.Y, command.Z);
         }
 
         UpdateSnapshot(snapshot);
+    }
+
+    /// <summary>
+    /// RB + A/B/X/Y：deadman 按住、摇杆回中、按键刚按下时触发一次动作。
+    /// </summary>
+    private void TryTriggerAction(
+        bool[] previousButtons, bool[] currentButtons, GamepadCommand command, bool deadman)
+    {
+        var now = Environment.TickCount64;
+        var sinceLast = now - Interlocked.Read(ref _lastActionTicks);
+
+        foreach (var (key, actionName) in _gamepad.Actions)
+        {
+            if (!GamepadActions.TryResolveButton(key, out var index) ||
+                !RobotActionCatalog.TryParse(actionName, out var action))
+            {
+                continue;
+            }
+
+            if (!GamepadActions.ShouldFire(
+                    previousButtons,
+                    currentButtons,
+                    index,
+                    deadman,
+                    command,
+                    sinceLast,
+                    Math.Clamp(_options.ActionCooldownMs, 500, 10000)))
+            {
+                continue;
+            }
+
+            Interlocked.Exchange(ref _lastActionTicks, now);
+            Interlocked.Exchange(
+                ref _driveLockedUntilTicks,
+                now + Math.Clamp(_options.ActionLockoutMs, 1000, 15000));
+
+            _logger.LogInformation(
+                "组合键触发动作：RB + {Button} → {Action}", ButtonName(index), RobotActionCatalog.ToName(action));
+
+            _ = Task.Run(async () =>
+            {
+                var outcome = await _motion.PerformActionAsync(action).ConfigureAwait(false);
+                if (!outcome.Success)
+                {
+                    _logger.LogWarning("动作未执行：{Message}", outcome.Message);
+                }
+            });
+
+            return;
+        }
     }
 
     /// <summary>

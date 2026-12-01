@@ -42,7 +42,7 @@ public sealed class RobotMotionMcpDevice : McpIoTDevice
         _mcpServer.AddTool(
             "self.robot.walk",
             "让机器人走一小段路或原地转身，到时间会自动停下。当用户说“往前走一点”“后退”“往左转”“向右走几步”时调用。" +
-            "每次最多走 3 秒；用户要更远就连续调用几次。",
+            "每次最多走 3 秒；用户要更远就连续调用几次。打招呼/挥手/欢呼/握手请用 self.robot.action。",
             new McpPropertyList
             {
                 new("direction", McpPropertyType.String, "方向：forward（前进）、backward（后退）、left（左平移）、right（右平移）、turn_left（左转）、turn_right（右转）"),
@@ -81,6 +81,31 @@ public sealed class RobotMotionMcpDevice : McpIoTDevice
             });
 
         _mcpServer.AddTool(
+            "self.robot.action",
+            "让机器人做一个预设动作。当用户说「打个招呼」「挥挥手」「欢呼一下」「握个手」时调用。" +
+            "动作执行完会自动回到走路模式，腿部也会参与平衡。",
+            new McpPropertyList
+            {
+                new("action", McpPropertyType.String, $"动作名：{RobotActionCatalog.Names}"),
+            },
+            async properties =>
+            {
+                var name = ReadString(properties, "action");
+                if (!RobotActionCatalog.TryParse(name, out var action))
+                {
+                    return new McpReturnValue
+                    {
+                        Value = $"不认识的动作“{name}”。可用：{RobotActionCatalog.Names}。"
+                    };
+                }
+
+                var outcome = await _motion.PerformActionAsync(action).ConfigureAwait(false);
+                SetState("moving", false);
+                SetState("last_error", outcome.Success ? string.Empty : outcome.Message);
+                return new McpReturnValue { Value = outcome.Message };
+            });
+
+        _mcpServer.AddTool(
             "self.robot.stop",
             "立刻让机器人停下（发送零速度）。用户说“停下”“别动了”“停”时调用。",
             new McpPropertyList(),
@@ -104,6 +129,7 @@ public sealed class RobotMotionMcpDevice : McpIoTDevice
             enabled = status.Enabled,
             dry_run = status.DryRun,
             moving = status.Moving,
+            action_pending = status.ActionPending,
             ready = status.Ready,
             work_mode = status.WorkMode,
             speed = new { x = Math.Round(status.X, 2), y = Math.Round(status.Y, 2), z = Math.Round(status.Z, 2) },

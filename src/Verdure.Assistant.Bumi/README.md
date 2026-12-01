@@ -88,6 +88,7 @@ curl -X POST http://192.168.55.1:5031/api/robot/stop
 | `self.camera.capture` | 拍一张照片（不分析），返回尺寸与时间 |
 | `self.camera.take_photo` | 拍一张照片并交给识图接口回答 `question`（用户说"你看到了什么"时调用） |
 | `self.robot.walk` | 走一小段或原地转身：`direction`（forward/backward/left/right/turn_left/turn_right）、`seconds`（1–3）、`speed_percent`（10–100） |
+| `self.robot.action` | 做预设动作：`action` = swing（挥手/打招呼）、cheer（欢呼）、shake（握手）、tear（擦眼泪） |
 | `self.robot.stop` | 立刻停车 |
 | `self.robot.get_device_status` | 运动状态（是否启用、是否移动、workmode、最近错误） |
 
@@ -112,6 +113,28 @@ curl -X POST http://192.168.55.1:5031/api/robot/stop
 如果状态接口里 `workMode` 是 30（失能）或其他值，`self.robot.walk` 不会让机器人动。
 切换工作模式（`ControlCmd.Walk` 等预设动作）目前没有做，流程与风险见
 [motion-test.md](https://github.com/maker-community/noetix_sdk_bumi_csharp/blob/main/docs/motion-test.md) 的 6.2、6.5 节。
+
+### 实测：高层 `publish_cmd` 的速度指令不会让这台机器人迈步（2026-12-01）
+
+按官方 `example_high.cpp` 的写法（`x = axes[1]`、`z = axes[0]`、`y = 0`，先发一次
+`ControlCmd.Walk` 再持续发 `Default + 速度`）在机器人上实测：
+
+| 指令 | workmode | 关节最大位移 |
+|---|---|---|
+| `x=0.20`（前进） | 2 | 0.028–0.066 rad（约 2–4°，只是站立平衡的微调） |
+| `z=±0.30`（转身） | 2 | 0.04–0.07 rad，肉眼可见轻微晃动 |
+| `ControlCmd.Swing`（挥手） | 2 → 8 → 2 | 1.7 rad |
+
+也就是说：**高层接口收到了速度，也只是"重心微调"，不会迈步**。官方示例
+`examples/cpp/example_policy.cpp` 里的行走是用 **`LowController` + ONNX 策略**
+（`policy/policy.onnx`，注释里叫 WALK ONNX）自己算关节目标实现的，不是高层速度指令。
+
+本服务用不了那条路的直接原因：`HighController` 与 `LowController` **不能链接进同一个库**
+（全局符号重复），而语音服务所在的 `libnoetix_bumi_c.so` 已经同时包含 media + high。
+
+要让机器人真的走，需要**单独的 walker 进程**（low 库 + `policy.onnx`），语音服务通过
+stdin / 本地 socket / HTTP 把速度传给它。这属于新工程，且必须在真机上调参与安全验证。
+
 
 ## 配置
 
@@ -191,6 +214,9 @@ curl -X POST http://192.168.55.1:5031/api/robot/stop
   `MaxLinear` / `MaxTurn` / `MaxDurationSeconds` / `MaxHoldSeconds` 在代码里还有硬上限
   （0.5 / 0.6 / 3 秒 / 30 秒），配置写大也不会越界。`Gamepad.Enabled` 打开后才启用手柄，
   轴号请先用 `jstest --event /dev/input/js0` 核对再改；deadman 键松开即停。
+- `SettleMs`：停车后继续发零速度的时间（默认 1500 ms）。断联/松手时靠它让步态收住站定，
+  **不是**把机器人切到失能。`ActionPreDelayMs` / `ActionLockoutMs` / `ActionCooldownMs`：
+  动作下发前的预流时间、动作期间锁住摇杆的时间、两次动作的最小间隔。
 
 ### 手柄：先监听，再驱动
 
@@ -224,13 +250,57 @@ curl http://192.168.55.1:5031/api/robot/gamepad
 所以默认映射是 `ForwardAxis=1`、`StrafeAxis=0`、`TurnAxis=3`；扳机（2/5）不要映射，
 它们静止时在极值上，误配会让机器人一直动。
 
+### RB + A/B/X/Y：组合键触发动作
+
+按住 **RB**（deadman）的同时**点按** A/B/X/Y，触发对应的出厂预设动作：
+
+| 组合 | 默认动作 | 实测 workmode |
+|---|---|---|
+| RB + A | `swing` 挥手/打招呼 | 2 → 8 → 2 |
+| RB + B | `cheer` 欢呼 | 2 → 10 → 2 |
+| RB + X | `shake` 握手 | 2 → 9 → 2 |
+| RB + Y | 未绑定（留空，避免误触发高风险动作） | — |
+
+触发条件（缺一不可）：
+
+1. deadman（RB）按住；
+2. 摇杆基本回中（|x|,|y|,|z| ≤ 0.05）——避免边走边摆手；
+3. 按键是**刚按下**的那一下（按住不会反复触发）；
+4. 距上次动作超过 `ActionCooldownMs`（默认 3 秒）。
+
+触发后 `ActionLockoutMs`（默认 6 秒）内忽略摇杆，让动作完整做完；动作在连续的 `Default` 流里
+**发一次**，随后继续发 `Default` 直到动作自行结束（官方语义）。
+
+只开放四个上身预设：`swing` / `cheer` / `shake` / `tear`（擦眼泪）。**刻意不开放**舞蹈、倒地起身、
+示教，以及 `ControlCmd.Start` —— 后者在 workmode ≠ 30 时是"使能开关"，会把机器人当场失能。
+
+想换键位就改 `BumiMotion:Gamepad:Actions`（键名可以是 `A`/`B`/`X`/`Y`/`LB`/`RB` 或按键号）：
+
+```json
+"Actions": { "A": "swing", "B": "cheer", "X": "shake", "Y": "tear" }
+```
+
+### 手柄断联保护
+
+| 情况 | 行为 |
+|---|---|
+| 接收器掉线、手柄关机、读事件出错 | 立即 `StopAndSettle`：清掉速度与排队动作，继续发 `SettleMs`（默认 1.5 秒）零速度 `Default`，让步态收住站定 |
+| 1 秒内没有任何事件 | 同上（掉线时既没有 EOF 也没有按键，只能靠超时判断） |
+| 重连 | 需要**重新按住 RB** 才会再驱动（重连后按键状态从"全松开"开始，必须重新按下） |
+| 服务正常停止 | `Stop()`，不发整定脉冲（systemd 停服务时机器人本来就该被人工接管） |
+
+**"站定"不是 workmode 30（失能）。** 失能会让关节松开、机器人直接瘫倒；这里只是让走路步态收到零速度、
+原地站住。软件不会自动发 `Start` 去"恢复"，因为那个指令是切换语义，方向搞错就是瘫倒。
+
 ## 安全（让机器人动之前先读）
 
 - 运动默认关闭。打开前确认机器人**系好安全带（吊架/安全绳）、周围清空、手边有急停**。
 - 每条语音指令最多 3 秒、速度有硬上限，到点自动发零速度；`POST /api/robot/stop` 任何时候都能停。
-- 手柄必须按住 deadman 键才动；松开、接收器掉线或 1 秒没有数据都会立刻停。
-- 运控进入保护模式（workmode 26）时运动服务会自己停车并打告警，此时先检查机器人姿态，
-  不要靠软件"恢复"。
+- 手柄必须按住 deadman 键才动；松开、接收器掉线或 1 秒没有数据都会立刻停并零速站定。
+- 组合键（RB+A/B/X/Y）只在摇杆回中时响应，且动作执行期间锁住摇杆。
+- 只开放四个上身预设动作；舞蹈、倒地起身、示教与 `ControlCmd.Start` 都不在允许列表里。
+- 运控进入保护模式（workmode 26）或失能（30）时，运动服务拒绝发动作并打告警；
+  先检查姿态与安全绳，不要靠软件"恢复"。
 - 只用 `HighController`（工厂步态 + 速度指令），没有用 `LowController` 直接控关节。
 - 真机验证必须有人盯着做，参考
   [motion-test.md](https://github.com/maker-community/noetix_sdk_bumi_csharp/blob/main/docs/motion-test.md)

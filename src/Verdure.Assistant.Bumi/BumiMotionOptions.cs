@@ -37,6 +37,32 @@ public sealed class BumiMotionOptions
     /// <summary>等待 <c>HighController.Init()</c> 的时间。运控没就绪时它会一直阻塞。</summary>
     public int InitTimeoutSeconds { get; set; } = 15;
 
+    /// <summary>
+    /// 停车后继续发零速度的时间。走路时松手/断联后，靠这段"零速站定"让步态收住（站立）。
+    /// 注意这不是 workmode 30（失能），失能会让机器人直接瘫倒。
+    /// </summary>
+    public int SettleMs { get; set; } = 1500;
+
+    /// <summary>下发动作前先发多久的 Default，让发布流稳定下来（实测动作要在连续流里发）。</summary>
+    public int ActionPreDelayMs { get; set; } = 500;
+
+    /// <summary>触发动作后禁止摇杆驱动的时长，避免动作执行中被速度指令打断。</summary>
+    public int ActionLockoutMs { get; set; } = 6000;
+
+    /// <summary>两次动作之间的最小间隔。</summary>
+    public int ActionCooldownMs { get; set; } = 3000;
+
+    /// <summary>
+    /// 发速度时带的 action。<c>default</c> = <see cref="Noetix.Sdk.Bumi.ControlCmd.Default"/>（空闲），
+    /// <c>walk</c> = 开始驱动时先补一次 <see cref="Noetix.Sdk.Bumi.ControlCmd.Walk"/>，之后发 Default + 速度。
+    /// </summary>
+    /// <remarks>
+    /// 官方 <c>example_high.cpp</c> 的做法：<c>action = DEFAULT; x = axes[1]; yaw = axes[0];</c>
+    /// 并在按 LB+X 时发一次 <c>ControlCmd::WALK</c>。实测（2026-12-01）只发 <c>Default + 速度</c> 时
+    /// 关节只有 0.04–0.07 rad 的微动、不迈步，所以这里按官方流程在开始驱动时补一次 Walk。
+    /// </remarks>
+    public string DriveAction { get; set; } = "walk";
+
     public BumiGamepadOptions Gamepad { get; set; } = new();
 }
 
@@ -82,6 +108,17 @@ public sealed class BumiGamepadOptions
 
     /// <summary>每次采样把运动窗口往后延这么久；松手或接收器掉线后最多这么久就停。</summary>
     public int HoldMs { get; set; } = 400;
+
+    /// <summary>
+    /// RB + A/B/X/Y 的动作映射：键名（A/B/X/Y 或按键号）→ 动作名（见 <see cref="RobotActionCatalog"/>）。
+    /// 留空表示该键不绑动作。默认只绑三个上身动作，舞蹈等高风险动作不开放。
+    /// </summary>
+    public Dictionary<string, string> Actions { get; set; } = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["A"] = "swing",
+        ["B"] = "cheer",
+        ["X"] = "shake",
+    };
 }
 
 /// <summary>摄像头/识图配置（配置节 <c>BumiCamera</c>）。</summary>

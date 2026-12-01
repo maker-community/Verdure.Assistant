@@ -22,6 +22,7 @@ builder.Services.Configure<BumiCameraOptions>(builder.Configuration.GetSection("
 builder.Services.Configure<BumiMotionOptions>(builder.Configuration.GetSection("BumiMotion"));
 builder.Services.AddSingleton<IImageCaptureService, BumiCameraCaptureService>();
 builder.Services.AddSingleton<BumiMotionService>();
+builder.Services.AddHostedService<BumiMotionWarmUpService>();
 builder.Services.AddHostedService<BumiToolRegistrationService>();
 builder.Services.AddSingleton<GamepadTeleopService>();
 builder.Services.AddHostedService(provider => provider.GetRequiredService<GamepadTeleopService>());
